@@ -417,3 +417,30 @@ async def test_detached_incluster_matches_attached_nonroot_user_workdir_and_env(
             "err\n",
             19,
         )
+
+
+async def test_detached_incluster_keeps_the_attached_nonroot_environment_and_limits(
+    harbor_runner_pod: tuple[KubernetesEnvironment, KubernetesApis],
+) -> None:
+    """A non-root detached command sees the environment an attached command sees.
+
+    The attached path switches user with ``su``, whose PAM session sets variables
+    and limits (on ubuntu:24.04: LANG, MAIL, PATH and the open-file limit). The
+    detached path must give the command the same ones, whatever its timeout.
+    """
+    environment, _ = harbor_runner_pod
+    command = "env | LC_ALL=C sort; umask; ulimit -a"
+    results = [
+        await asyncio.wait_for(
+            environment.exec(command, cwd="/tmp", user="nobody", timeout_sec=timeout),
+            30,
+        )
+        for timeout in (120, _LONG_SEC)
+    ]
+    attached, detached = results
+    assert attached.return_code == 0, attached.stderr
+    assert (detached.stdout, detached.stderr, detached.return_code) == (
+        attached.stdout,
+        attached.stderr,
+        attached.return_code,
+    )
