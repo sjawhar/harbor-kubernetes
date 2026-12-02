@@ -65,7 +65,8 @@ SIGKILL. Each attempt requires a matching group leader or, if the leader is
 gone, a recorded member with the same PID, start time, session, and process
 group. Cleanup is separate and removes state only through validated paths.
 Before it has a start mark, the runner warns and leaves the command directory
-intact if it cannot validate the mark or confirm that none exists.
+intact if it cannot validate the mark or confirm that none exists. If it cannot
+acquire the launch lock, the warning reports that failure.
 
 The package has no dependency on a particular Harbor host. It works with a normal
 `harbor run` from a machine that has Kubernetes credentials, as well as from a service

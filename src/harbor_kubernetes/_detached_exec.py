@@ -308,7 +308,12 @@ if private_dir "$directory"; then
     cd -- "$directory" || exit
     umask 077
     (
-        flock -x -w 1 9 && rm -f -- stdin || exit
+        flock -x -w 1 9 || {
+            lock_status=$?
+            printf 'could not acquire launch lock\n' >&2
+            exit "$lock_status"
+        }
+        rm -f -- stdin || exit
         if present started; then
             private_dir "$receiver" || unsafe "$receiver"
             [ ! -L started ] && [ -f started ] || unsafe "$directory/started"

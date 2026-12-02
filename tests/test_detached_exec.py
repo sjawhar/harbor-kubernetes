@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import fcntl
 import os
 import shlex
 import shutil
@@ -15,6 +16,8 @@ import threading
 import time
 from collections import deque
 from collections.abc import Callable, Iterator
+from contextlib import nullcontext
+from dataclasses import replace
 from functools import partial
 from pathlib import Path
 from typing import BinaryIO, cast, final, override
@@ -1273,6 +1276,8 @@ async def test_detached_exec_retains_state_when_start_mark_is_unconfirmed(
     fault: str, diagnostic: str | None, tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
     transport = _InertCancelTransport(tmp_path)
+    if fault == "lock-error":
+        transport.timing = replace(transport.timing, attempt_sec=2)
     state_root = transport.runtime / Path(STATE_ROOT).name
     state_root.mkdir(mode=0o700)
     directory = state_root / "harbor-exec-unconfirmed"
@@ -1312,25 +1317,30 @@ async def test_detached_exec_retains_state_when_start_mark_is_unconfirmed(
             raise original_error
         # Only the revoke and removal scripts run, against fixture state.
         assert stage in {_CANCEL, _CLEANUP}
-        if stage == _CANCEL:
-            if fault == "lock-error":
-                return 1, b"", b"could not acquire launch lock"
-            if fault == "outage" or fail_once:
-                fail_once = False
-                raise WebSocketConnectionClosedException("cancel stream unavailable")
-        done = subprocess.run(
-            [
-                "sh",
-                "-c",
-                _remap_detached_path_assignments(script, transport.runtime),
-                stage,
-                str(directory),
-            ],
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            check=False,
-            timeout=3,
-        )
+        if stage == _CANCEL and (fault == "outage" or fail_once):
+            fail_once = False
+            raise WebSocketConnectionClosedException("cancel stream unavailable")
+        # Release the lock before any follow-on cleanup can run.
+        with (
+            (directory / "lock").open("ab")
+            if stage == _CANCEL and fault == "lock-error"
+            else nullcontext()
+        ) as launch_lock:
+            if launch_lock is not None:
+                fcntl.flock(launch_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            done = subprocess.run(
+                [
+                    "sh",
+                    "-c",
+                    _remap_detached_path_assignments(script, transport.runtime),
+                    stage,
+                    str(directory),
+                ],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                check=False,
+                timeout=attempt_timeout_sec if launch_lock is not None else 3,
+            )
         return done.returncode, done.stdout, done.stderr
 
     detached = DetachedExec(
