@@ -41,16 +41,23 @@ to stay in the command's process group. Numeric IDs need `getent` to look up
 the account name.
 
 Detached commands store their state under `/run/harbor-kubernetes` in the main
-container. `/run` must be writable by root but not by task users. The runner
-accepts only a root-owned state directory with mode `0700`. Clearing `/tmp`
-does not affect this state.
+container. The image must provide `/run`. The directory must be writable by root
+but not by task users. The runner accepts only a root-owned state directory with
+mode `0700`. Clearing `/tmp` does not affect this state.
 
 The runner prepares a single-use launch permit. Cancellation can revoke it
 before start. An unused permit expires. If the supervisor fails to save the
 result or the command directory disappears, the runner reports an error.
+If a status or output read finds no state, the runner checks whether the pod or
+main container was replaced before it reports missing state.
+
 On cancellation or a client timeout, the runner sends SIGTERM and then SIGKILL
-to the original process group when it can confirm the signal is safe. It removes
-the command state if the same container is still reachable.
+to the original process group when it can confirm the signal is safe. If the
+state files disappeared, the runner first checks the leader's process group and
+start time against the start mark it already read. If SIGTERM ends the leader,
+the runner sends SIGKILL only if it can still identify a member of that group.
+The runner does not signal a group it cannot identify. It removes any remaining
+command state in the original container when the paths are safe to use.
 
 The package has no dependency on a particular Harbor host. It works with a normal
 `harbor run` from a machine that has Kubernetes credentials, as well as from a service

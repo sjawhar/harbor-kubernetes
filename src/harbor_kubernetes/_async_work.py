@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-from collections.abc import Awaitable
+from collections.abc import Awaitable, Callable
 
 
 async def finish_task(work: asyncio.Task[object]) -> None:
@@ -23,3 +23,7 @@ async def shield_and_finish[T](awaitable: Awaitable[T]) -> T:
     except asyncio.CancelledError:
         await finish_task(work)
         raise
+
+
+async def run_file_work[T](operation: Callable[[], T]) -> T:
+    return await shield_and_finish(asyncio.to_thread(operation))

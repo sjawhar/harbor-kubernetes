@@ -8,6 +8,7 @@ import shlex
 import tempfile
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
+from functools import partial
 from typing import BinaryIO, Final, Protocol, final
 from uuid import uuid4
 
@@ -20,36 +21,53 @@ from websocket import (
     WebSocketTimeoutException,
 )
 
-from harbor_kubernetes._async_work import shield_and_finish
+from harbor_kubernetes._async_work import run_file_work, shield_and_finish
 from harbor_kubernetes.transport import (
     TIMEOUT_KILL_AFTER_SEC,
     KubernetesExecStreamClosedError,
+    KubernetesPodGoneError,
     decode_output,
 )
+
+__all__ = [
+    "ContainerIdentity",
+    "DetachedExec",
+    "DetachedTiming",
+    "_PATH_ASSIGNMENTS",
+    "_STATE_MISSING",
+    "_STATE_ROOT",
+    "with_detached_timeout",
+]
 
 _PERMIT_LOST: Final = 46
 _STATE_MISSING: Final = 47
 _READ_BYTES: Final = 4 * 1024 * 1024
-_STATE_ROOT: Final = "/run/harbor-kubernetes"
+_RUNTIME_ROOT: Final = "/run"
+_STATE_DIR_NAME: Final = "harbor-kubernetes"
+_STATE_ROOT: Final = f"{_RUNTIME_ROOT}/{_STATE_DIR_NAME}"
 _LOG = logging.getLogger(__name__)
 
+_PATH_ASSIGNMENTS: Final = (
+    f"system_root=/\nruntime_root={_RUNTIME_ROOT}\ntrusted_uid=0\n"
+)
+_MISSING = r"""
+missing() { printf 'Detached exec requires %s in the task image\n' "$1" >&2; exit 1; }
+"""
+
 # Only prepare can create the shared root. No stage follows a symlink or walks
-# through an ancestor writable by the task user. FakeCluster remaps these three
-# assignments in its local shell, never in commands sent to Kubernetes.
+# through an ancestor writable by the task user.
 _PATHS = (
-    f"permit_lost={_PERMIT_LOST}\nstate_missing={_STATE_MISSING}\n"
+    _MISSING
+    + _PATH_ASSIGNMENTS
+    + f"permit_lost={_PERMIT_LOST}\nstate_missing={_STATE_MISSING}\n"
+    + f'state_root="$runtime_root/{_STATE_DIR_NAME}"\n'
     + r"""
-system_root=/
-runtime_root=/run
-trusted_uid=0
-state_root="$runtime_root/harbor-kubernetes"
 directory=$1
 permit="$directory.permit"
 receiver="$directory.receiver"
 
 present() { [ -L "$1" ] || [ -e "$1" ]; }
 unsafe() { printf 'Unsafe detached exec state path: %s\n' "$1" >&2; exit 1; }
-missing() { printf 'Detached exec requires %s in the task image\n' "$1" >&2; exit 1; }
 
 ancestor() {
     [ ! -L "$1" ] && [ -d "$1" ] || unsafe "$1"
@@ -76,6 +94,10 @@ require_state() {
 }
 
 ancestor "$system_root"
+if ! present "$runtime_root"; then
+    printf 'Detached exec runtime directory is missing: %s. Provide a root-writable directory at this path.\n' "$runtime_root" >&2
+    exit 1
+fi
 ancestor "$runtime_root"
 [ "${directory%/*}" = "$state_root" ] || unsafe "$directory"
 case "${directory##*/}" in harbor-exec-*) ;; *) unsafe "$directory" ;; esac
@@ -83,8 +105,9 @@ case "${directory##*/}" in harbor-exec-*) ;; *) unsafe "$directory" ;; esac
 )
 _EXISTING_ROOT = _PATHS + 'require_state "$state_root"\n'
 
-_PROBE = r"""
-missing() { printf 'Detached exec requires %s in the task image\n' "$1" >&2; exit 1; }
+_PROBE = (
+    _MISSING
+    + r"""
 cd -- "$1" || exit
 setsid -f --wait sh -c 'exit 23' >/dev/null 2>&1
 [ "$?" -eq 23 ] || missing 'setsid --wait'
@@ -111,13 +134,17 @@ if [ "$2" = yes ]; then
     esac
 fi
 """
+)
 
 _PREPARE = (
     _PATHS
     + r"""
 umask 077
 if ! present "$state_root"; then
-    mkdir -m 700 -- "$state_root" 2>/dev/null || present "$state_root" || exit 1
+    mkdir -m 700 -- "$state_root" 2>/dev/null || present "$state_root" || {
+        printf 'Could not create detached exec state directory: %s. Check that the main container runs as root and its runtime directory is writable.\n' "$state_root" >&2
+        exit 1
+    }
 fi
 # Some filesystems propagate setgid even when mkdir requests ordinary mode bits.
 # Normalize only a trusted, already-private directory in the reserved location.
@@ -196,13 +223,16 @@ code=$?
 # the final ') ' in /proc/PID/stat and require the original session and group.
 _GROUP_IDENTITY = r"""
 valid_pgid() { case "$1" in ''|0*|1|*[!0-9]*) return 1 ;; esac; }
-leader_start_time() {
-    local pid="$1" line
-    valid_pgid "$pid" || return 1
-    IFS= read -r line < "/proc/$pid/stat" || return 1
+group_member_start_time() {
+    local pid="$1" pgid="$2" line
+    IFS= read -r line 2>/dev/null < "/proc/$pid/stat" || return 1
     set -- ${line##*) }
-    [ "$3" = "$pid" ] && [ "$4" = "$pid" ] && [ -n "${20}" ] || return 1
-    printf '%s\n' "${20}"
+    [ "$3" = "$pgid" ] && [ "$4" = "$pgid" ] && [ -n "${20}" ] || return 1
+    member_start_time=${20}
+}
+leader_start_time() {
+    valid_pgid "$1" && group_member_start_time "$1" "$1" || return 1
+    printf '%s\n' "$member_start_time"
 }
 """
 
@@ -271,22 +301,32 @@ if private_dir "$permit"; then
 fi
 """
 
+_SIGNAL_GROUP = r"""
+require_group_proof() {
+    valid_pgid "$1" || exit 1
+    case "$2" in ''|*[!0-9]*) exit 1 ;; esac
+}
+signal_group() {
+    bash -c 'kill -s "$1" -- "-$2" 2>/dev/null || :' harbor-detach-signal "$1" "$2"
+}
+"""
+
 _CANCEL = (
     _EXISTING_ROOT
     + _GROUP_IDENTITY
+    + _SIGNAL_GROUP
     + _REVOKE
     + r"""
-signal_group() {
-    local sig="$1" pgid="$2" start_time="$3" require_leader="$4" live
-    valid_pgid "$pgid" || exit 1
-    case "$start_time" in ''|*[!0-9]*) exit 1 ;; esac
+signal_recorded_group() {
+    local sig="$1" pgid="$2" start_time="$3" live
+    require_group_proof "$pgid" "$start_time"
     live=$(leader_start_time "$pgid" 2>/dev/null) || live=
     if [ "$live" != "$start_time" ]; then
-        # With no start mark on disk, do not signal without a live original
-        # leader. With intact state, descendants can outlive that leader.
-        [ "$require_leader" = no ] && [ ! -e "/proc/$pgid/stat" ] || return 0
+        # The protected start mark and receiver still identify this group after
+        # its leader exits. A different leader in /proc is never safe to signal.
+        [ ! -e "/proc/$pgid/stat" ] || return 0
     fi
-    bash -c 'kill -s "$1" -- "-$2" 2>/dev/null || :' harbor-detach-signal "$sig" "$pgid"
+    signal_group "$sig" "$pgid"
 }
 
 if private_dir "$directory"; then
@@ -297,11 +337,56 @@ if private_dir "$directory"; then
         if [ -f started ] && private_dir "$receiver"; then
             read -r pgid start_time < started || exit
             [ -z "$3" ] || { [ "$pgid" = "$3" ] && [ "$start_time" = "$4" ]; } || exit 1
-            signal_group "$2" "$pgid" "$start_time" no
+            signal_recorded_group "$2" "$pgid" "$start_time"
+        elif [ -n "$3" ]; then
+            exit "$state_missing"
         fi
     ) 9>>lock
-elif [ -n "$3" ] && private_dir "$receiver"; then
-    signal_group "$2" "$3" "$4" yes
+elif [ -n "$3" ]; then
+    exit "$state_missing"
+fi
+"""
+)
+
+# The runner has already seen a start mark, but the files are gone. Check the
+# live leader before signaling. If TERM takes out the leader, a member observed
+# before TERM can prove the same session and group survived the grace period.
+_CANCEL_CONFIRMED = (
+    _PATHS
+    + _GROUP_IDENTITY
+    + _SIGNAL_GROUP
+    + r"""
+pgid=$3
+start_time=$4
+require_group_proof "$pgid" "$start_time"
+[ "$(leader_start_time "$pgid")" = "$start_time" ] || exit 0
+if [ "$2" = KILL ]; then
+    signal_group KILL "$pgid"
+    exit
+fi
+
+members=$(
+    for path in /proc/[0-9]*/stat; do
+        pid=${path%/stat}
+        pid=${pid##*/}
+        if [ "$pid" != "$pgid" ] && group_member_start_time "$pid" "$pgid"; then
+            printf '%s:%s\n' "$pid" "$member_start_time"
+        fi
+    done
+)
+[ "$(leader_start_time "$pgid")" = "$start_time" ] || exit 0
+signal_group TERM "$pgid"
+sleep "$5" || exit
+if [ "$(leader_start_time "$pgid")" = "$start_time" ]; then
+    signal_group KILL "$pgid"
+elif [ ! -e "/proc/$pgid/stat" ]; then
+    for member in $members; do
+        if group_member_start_time "${member%:*}" "$pgid" &&
+           [ "$member_start_time" = "${member#*:}" ]; then
+            signal_group KILL "$pgid"
+            break
+        fi
+    done
 fi
 """
 )
@@ -320,10 +405,6 @@ if private_dir "$receiver"; then
 fi
 """
 )
-
-
-class KubernetesPodGoneError(RuntimeError):
-    """Raised when the trial's pod or main container is gone or replaced."""
 
 
 class _StateMissingError(RuntimeError):
@@ -412,10 +493,13 @@ class DetachedExec:
         run: RunExec,
         read_identity: Callable[[float], Awaitable[ContainerIdentity]],
         timing: DetachedTiming,
+        *,
+        pod_label: str,
     ) -> None:
         self._run = run
         self._read_identity = read_identity
         self._timing = timing
+        self._pod_label = pod_label
         self._identity: ContainerIdentity | None = None
         self._directory = f"{_STATE_ROOT}/harbor-exec-{uuid4().hex}"
         self._group: _Group | None = None
@@ -431,7 +515,7 @@ class DetachedExec:
     async def _verify_identity(self, deadline: float | None) -> None:
         if await self._read_identity(self._attempt(deadline)) != self._identity:
             raise KubernetesPodGoneError(
-                "The detached exec pod or main container was replaced"
+                f"Pod {self._pod_label} or its main container was replaced"
             )
 
     async def _exchange(
@@ -470,14 +554,19 @@ class DetachedExec:
         stderr_sink: BinaryIO | None = None,
     ) -> _Response:
         await self._verify_identity(deadline)
-        return await self._exchange(
-            deadline,
-            stage,
-            script,
-            *args,
-            stdout_sink=stdout_sink,
-            stderr_sink=stderr_sink,
-        )
+        try:
+            return await self._exchange(
+                deadline,
+                stage,
+                script,
+                *args,
+                stdout_sink=stdout_sink,
+                stderr_sink=stderr_sink,
+            )
+        except _StateMissingError:
+            # The exec can land on a new container after an earlier GET.
+            await self._verify_identity(deadline)
+            raise
 
     def _record_status(self, stdout: bytes, stderr: bytes) -> _Completion | None:
         mark, _, status = stdout.partition(b"\n")
@@ -552,6 +641,7 @@ class DetachedExec:
         script: str,
         *args: str,
         outage_sec: float | None = None,
+        outage_from_first_failure: bool = False,
         stdout_sink: BinaryIO | None = None,
         stderr_sink: BinaryIO | None = None,
     ) -> _Response:
@@ -559,7 +649,7 @@ class DetachedExec:
         loop = asyncio.get_running_loop()
         # Output streams have their own frame timeout. An outage limits when
         # we can retry a failed read, not how long a responsive one can run.
-        outage_end = None if stage == "read" else loop.time() + budget
+        outage_end = None if outage_from_first_failure else loop.time() + budget
         attempt_end = deadline
         if outage_end is not None and (deadline is None or outage_end < deadline):
             attempt_end = outage_end
@@ -626,6 +716,7 @@ class DetachedExec:
                     str(offset // _READ_BYTES),
                     str(max(0, min(_READ_BYTES, stdout_size - offset))),
                     str(max(0, min(_READ_BYTES, stderr_size - offset))),
+                    outage_from_first_failure=True,
                     stdout_sink=stdout,
                     stderr_sink=stderr,
                 )
@@ -633,12 +724,11 @@ class DetachedExec:
                 raise RuntimeError(
                     "Detached exec output did not match its recorded size"
                 )
-            return await shield_and_finish(
-                asyncio.to_thread(_decode_files, stdout, stderr)
-            )
+            return await run_file_work(partial(_decode_files, stdout, stderr))
 
     async def _cleanup(self, *, cancel: bool) -> None:
-        async def best_effort(stage: str, script: str, *args: str) -> None:
+        async def best_effort(stage: str, script: str, *args: str) -> bool:
+            """Return False only if the original container reported missing state."""
             # Use a fresh, short budget even when the caller's deadline expired.
             try:
                 await self._retry(
@@ -647,21 +737,32 @@ class DetachedExec:
             except KubernetesPodGoneError:
                 raise
             except _StateMissingError:
-                # If even the protected root is missing, neither the directory
-                # nor the proof needed for a safe fallback signal remains.
-                pass
+                return False
             except (RuntimeError, *_ATTEMPT_ERRORS) as error:
                 _LOG.warning(
                     "Could not %s detached exec %s: %s", stage, self._directory, error
                 )
+            return True
 
         try:
             if cancel:
                 group = self._group
                 proof = (str(group.pgid), str(group.start_time)) if group else ("", "")
-                await best_effort("cancel", _CANCEL, "TERM", *proof)
-                await asyncio.sleep(self._timing.grace_sec)
-                await best_effort("cancel", _CANCEL, "KILL", *proof)
+                if await best_effort("cancel", _CANCEL, "TERM", *proof):
+                    await asyncio.sleep(self._timing.grace_sec)
+                    if (
+                        not await best_effort("cancel", _CANCEL, "KILL", *proof)
+                        and group is not None
+                    ):
+                        await best_effort("cancel", _CANCEL_CONFIRMED, "KILL", *proof)
+                elif group is not None:
+                    await best_effort(
+                        "cancel",
+                        _CANCEL_CONFIRMED,
+                        "TERM",
+                        *proof,
+                        str(self._timing.grace_sec),
+                    )
             await best_effort("cleanup", _CLEANUP)
         except KubernetesPodGoneError:
             # A replacement has none of this invocation's state. In particular,

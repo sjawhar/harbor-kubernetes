@@ -15,6 +15,7 @@ from harbor.models.trial.paths import TrialPaths
 from kubernetes import client as k8s_client
 from websocket import WebSocketTimeoutException
 
+from harbor_kubernetes._detached_exec import _PATH_ASSIGNMENTS, _STATE_ROOT
 from harbor_kubernetes.environment import KubernetesApis, KubernetesEnvironment
 from harbor_kubernetes.network_policy import (
     CiliumNetworkPolicyManifest,
@@ -379,21 +380,14 @@ class FakeCluster:
                 "Local detached exec requires a fake pod runtime directory"
             )
         remote = Path(command[4])
-        assert remote.parent == Path("/run/harbor-kubernetes")
-        script = (
-            command[2]
-            .replace(
-                "\nsystem_root=/\n",
-                f"\nsystem_root={shlex.quote(str(runtime_dir.parent))}\n",
-                1,
-            )
-            .replace(
-                "\nruntime_root=/run\n",
-                f"\nruntime_root={shlex.quote(str(runtime_dir))}\n",
-                1,
-            )
-            .replace("\ntrusted_uid=0\n", f"\ntrusted_uid={os.geteuid()}\n", 1)
+        assert remote.parent == Path(_STATE_ROOT)
+        assert _PATH_ASSIGNMENTS in command[2], "Detached script has no paths"
+        assignments = (
+            f"system_root={shlex.quote(str(runtime_dir.parent))}\n"
+            f"runtime_root={shlex.quote(str(runtime_dir))}\n"
+            f"trusted_uid={os.geteuid()}\n"
         )
+        script = command[2].replace(_PATH_ASSIGNMENTS, assignments, 1)
         local = runtime_dir / remote.parent.name / remote.name
         return [*command[:2], script, command[3], str(local), *command[5:]]
 

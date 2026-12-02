@@ -52,15 +52,12 @@ from kubernetes.config.incluster_config import SERVICE_TOKEN_FILENAME
 from kubernetes.config.kube_config import KUBE_CONFIG_DEFAULT_LOCATION, KubeConfigMerger
 from kubernetes.stream import ws_client
 
-from harbor_kubernetes._async_work import finish_task, shield_and_finish
+from harbor_kubernetes._async_work import finish_task, run_file_work
 from harbor_kubernetes._detached_exec import (
     ContainerIdentity,
     DetachedExec,
     DetachedTiming,
     with_detached_timeout,
-)
-from harbor_kubernetes._detached_exec import (
-    KubernetesPodGoneError as KubernetesPodGoneError,
 )
 from harbor_kubernetes._kube_exec import bounded_websocket_call
 from harbor_kubernetes.network_policy import (
@@ -95,6 +92,7 @@ from harbor_kubernetes.transport import (
     write_directory_archive,
     write_stdin_frames,
 )
+from harbor_kubernetes.transport import KubernetesPodGoneError as KubernetesPodGoneError
 
 ENVIRONMENT_TYPE: Final = "kubernetes"
 CONTAINER_NAME: Final = "main"
@@ -388,6 +386,10 @@ def egress_probe(target: str) -> str:
     )
 
 
+def _needs_user_switch(user: str | int | None) -> TypeGuard[str | int]:
+    return user is not None and user not in ("root", 0)
+
+
 def _as_user_command(script: str, user: str | int | None, *, detached: bool) -> str:
     if user == "":
         raise ValueError("an empty user names no account: `su ''` would be root")
@@ -395,7 +397,7 @@ def _as_user_command(script: str, user: str | int | None, *, detached: bool) -> 
         raise ValueError(
             f"user name {user!r} starts with '-': `su` may parse it as an option"
         )
-    if user is None or user in ("root", 0):
+    if not _needs_user_switch(user):
         return script
     # Keep the PAM session but leave the command in the group we can signal.
     option = "--session-command" if detached else "-c"
@@ -419,10 +421,6 @@ def _timed_out_result(timeout_sec: int | None) -> ExecResult:
         stderr=f"Command timed out after {timeout_sec} seconds",
         return_code=TIMEOUT_EXIT_CODE,
     )
-
-
-async def _run_file_work[T](operation: Callable[[], T]) -> T:
-    return await shield_and_finish(asyncio.to_thread(operation))
 
 
 def _transfer_error(stderr: BinaryIO) -> str:
@@ -1279,7 +1277,6 @@ class KubernetesEnvironment(BaseEnvironment):
         stdin: tuple[BinaryIO, int] | None = None,
         stdout_sink: BinaryIO | None = None,
         stderr_sink: BinaryIO | None = None,
-        client_timeout_sec: float | None = None,
         attempt_timeout_sec: float | None = None,
     ) -> tuple[int, bytes, bytes]:
         apis = await self._apis()
@@ -1326,10 +1323,7 @@ class KubernetesEnvironment(BaseEnvironment):
                 receiving = asyncio.create_task(collected)
                 file_work = receiving
                 output = asyncio.shield(receiving)
-            if client_timeout_sec is None:
-                stdout, stderr = await output
-            else:
-                stdout, stderr = await asyncio.wait_for(output, client_timeout_sec)
+            stdout, stderr = await output
         finally:
             try:
                 await _close_on_own_thread(exec_stream)
@@ -1373,7 +1367,12 @@ class KubernetesEnvironment(BaseEnvironment):
             backoff_sec=self.DETACHED_RETRY_BACKOFF_SEC,
             max_backoff_sec=self.DETACHED_RETRY_MAX_BACKOFF_SEC,
         )
-        detached = DetachedExec(self._run, self._detached_identity, timing)
+        detached = DetachedExec(
+            self._run,
+            self._detached_identity,
+            timing,
+            pod_label=f"{self.pod_name} in {self.namespace}",
+        )
         return await detached.run(script, needs_su=needs_su, deadline=deadline)
 
     def remote_command(
@@ -1429,7 +1428,7 @@ class KubernetesEnvironment(BaseEnvironment):
                     with_detached_timeout(
                         _as_user_command(script, user, detached=True), timeout_sec
                     ),
-                    needs_su=user is not None and user not in ("root", 0),
+                    needs_su=_needs_user_switch(user),
                     deadline=deadline,
                 )
             script = self.remote_command(
@@ -1477,7 +1476,7 @@ class KubernetesEnvironment(BaseEnvironment):
             size = info.st_size
             if not (stat.S_ISREG(info.st_mode) and size):
                 staged = stack.enter_context(tempfile.TemporaryFile())
-                size = await _run_file_work(partial(_stage_upload, data, staged))
+                size = await run_file_work(partial(_stage_upload, data, staged))
                 data = staged
             await self._upload(
                 UPLOAD_FILE_SCRIPT, source, target_path, data, size, mode
@@ -1489,7 +1488,7 @@ class KubernetesEnvironment(BaseEnvironment):
         if not source.is_dir():
             raise FileNotFoundError(f"{source} is not a directory")
         with tempfile.TemporaryFile() as data:
-            await _run_file_work(partial(write_directory_archive, source, data))
+            await run_file_work(partial(write_directory_archive, source, data))
             size = data.tell()
             data.seek(0)
             await self._upload(UPLOAD_DIR_SCRIPT, source, target_dir, data, size)
@@ -1512,14 +1511,14 @@ class KubernetesEnvironment(BaseEnvironment):
                     raise FileNotFoundError(
                         f"{self.pod_name}:{source} {missing_message}"
                     )
-                if code == DIRECTORY_PATH_EXIT and script == DOWNLOAD_FILE_SCRIPT:
+                if code == DIRECTORY_PATH_EXIT:
                     raise IsADirectoryError(f"{self.pod_name}:{source} is a directory")
                 if code != 0:
                     raise RuntimeError(
                         f"Download of {self.pod_name}:{source} failed "
                         + f"(exit {code}): {_transfer_error(stderr)}"
                     )
-            await _run_file_work(partial(finish, data))
+            await run_file_work(partial(finish, data))
 
     @override
     async def download_file(self, source_path: str, target_path: Path | str) -> None:

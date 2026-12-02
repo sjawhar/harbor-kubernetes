@@ -48,21 +48,36 @@ class _SocketEnvironment(KubernetesEnvironment):
         return self._connect()
 
 
+def _read_upgrade_request(peer: socket.socket) -> tuple[bytes, dict[bytes, bytes]]:
+    with peer.makefile("rb") as wire:
+        request = wire.readline()
+        headers: dict[bytes, bytes] = {}
+        for line in iter(wire.readline, b"\r\n"):
+            assert line, "client closed before sending its upgrade request"
+            name, _, value = line.partition(b":")
+            headers[name.lower()] = value.strip()
+    return request, headers
+
+
+def _accept_upgrade(peer: socket.socket, key: bytes) -> None:
+    accept = base64.b64encode(
+        hashlib.sha1(key + b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11").digest()
+    )
+    peer.sendall(
+        b"HTTP/1.1 101 Switching Protocols\r\n"
+        + b"Upgrade: websocket\r\nConnection: Upgrade\r\n"
+        + b"Sec-WebSocket-Protocol: v4.channel.k8s.io\r\n"
+        + b"Sec-WebSocket-Accept: "
+        + accept
+        + b"\r\n\r\n"
+    )
+
+
 def _stall_peer(listener: socket.socket, stall: str) -> tuple[bytes, bytes | None]:
     peer, _ = listener.accept()
     with peer:
         peer.settimeout(5)
-        with peer.makefile("rb") as wire:
-            request = wire.readline()
-            key = None
-            authorization = None
-            for line in iter(wire.readline, b"\r\n"):
-                assert line, "client closed before sending its upgrade request"
-                name, _, value = line.partition(b":")
-                if name.lower() == b"sec-websocket-key":
-                    key = value.strip()
-                if name.lower() == b"authorization":
-                    authorization = value.strip()
+        request, headers = _read_upgrade_request(peer)
         if stall.startswith("proxy-"):
             if stall == "proxy-rejected":
                 peer.sendall(b"HTTP/1.1 403 Forbidden\r\n\r\n")
@@ -75,25 +90,14 @@ def _stall_peer(listener: socket.socket, stall: str) -> tuple[bytes, bytes | Non
                     break
                 peer.sendall(b"x")
         elif stall != "upgrade":
-            assert key is not None
-            accept = base64.b64encode(
-                hashlib.sha1(key + b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11").digest()
-            )
-            peer.sendall(
-                b"HTTP/1.1 101 Switching Protocols\r\n"
-                + b"Upgrade: websocket\r\nConnection: Upgrade\r\n"
-                + b"Sec-WebSocket-Protocol: v4.channel.k8s.io\r\n"
-                + b"Sec-WebSocket-Accept: "
-                + accept
-                + b"\r\n\r\n"
-            )
+            _accept_upgrade(peer, headers[b"sec-websocket-key"])
             if stall == "frame":
                 # A 128-byte binary frame with only the stdout channel byte sent.
                 peer.sendall(b"\x82\x7e\x00\x80\x01")
         assert peer.recv(1) == b"", (
             "the client did not close the stalled TCP connection"
         )
-    return request, authorization
+    return request, headers.get(b"authorization")
 
 
 @pytest.mark.parametrize(
@@ -168,25 +172,8 @@ def test_complete_websocket_frames_renew_the_read_timeout(
         peer, _ = listener.accept()
         with peer:
             peer.settimeout(5)
-            with peer.makefile("rb") as wire:
-                key = b""
-                for line in iter(wire.readline, b"\r\n"):
-                    assert line
-                    name, _, value = line.partition(b":")
-                    if name.lower() == b"sec-websocket-key":
-                        key = value.strip()
-            assert key
-            accept = base64.b64encode(
-                hashlib.sha1(key + b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11").digest()
-            )
-            peer.sendall(
-                b"HTTP/1.1 101 Switching Protocols\r\n"
-                + b"Upgrade: websocket\r\nConnection: Upgrade\r\n"
-                + b"Sec-WebSocket-Protocol: v4.channel.k8s.io\r\n"
-                + b"Sec-WebSocket-Accept: "
-                + accept
-                + b"\r\n\r\n"
-            )
+            _, headers = _read_upgrade_request(peer)
+            _accept_upgrade(peer, headers[b"sec-websocket-key"])
             assert ready.wait(5)
             for _ in range(5):
                 time.sleep(0.15)

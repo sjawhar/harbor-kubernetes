@@ -60,6 +60,10 @@ class KubernetesExecStreamClosedError(RuntimeError):
     """Raised when an exec stream closes without reporting a command status."""
 
 
+class KubernetesPodGoneError(RuntimeError):
+    """Raised when the trial's pod or main container is gone or replaced."""
+
+
 class _Pingable(Protocol):
     def ping(self) -> None: ...
 

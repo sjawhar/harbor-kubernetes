@@ -23,6 +23,7 @@ import pytest
 from kubernetes import client as k8s_client
 from websocket import WebSocketConnectionClosedException, WebSocketTimeoutException
 
+from harbor_kubernetes._detached_exec import _STATE_MISSING, _STATE_ROOT
 from harbor_kubernetes.environment import (
     KubernetesApis,
     KubernetesEnvironment,
@@ -91,7 +92,8 @@ class _LocalPod(FakeCluster):
         self.deferred_argv: list[str] | None = None
         self.on_deferred: Callable[[], object] | None = None
         self.replace_after_prepare: str | None = None
-        self.route_start_to_replacement = False
+        self.route_stage_to_replacement: str | None = None
+        self.replacement_exec_code: int | None = None
         self.replace_after_start: str | None = None
         self.identity_change: str | None = None
 
@@ -139,14 +141,15 @@ class _LocalPod(FakeCluster):
         if len(command) >= 5 and command[3].startswith("harbor-detach-"):
             stage = command[3]
             remote_dir = Path(command[4])
-            assert remote_dir.parent == Path("/run/harbor-kubernetes")
+            assert remote_dir.parent == Path(_STATE_ROOT)
             assert remote_dir.name.startswith("harbor-exec-")
             argv = self._local_exec_command(command)
             state = Path(argv[4])
             if self.state is None:
                 self.state = state
             assert self.state == state, "all stages must address one command directory"
-            if stage == _START and self.route_start_to_replacement:
+            if stage == self.route_stage_to_replacement:
+                assert self.identity_change is None
                 self.identity_change = "container"
                 receiver = self.scratch / "replacement"
                 receiver.mkdir()
@@ -197,6 +200,8 @@ class _LocalPod(FakeCluster):
                 check=False,
                 timeout=5,
             )
+            if stage == self.route_stage_to_replacement:
+                self.replacement_exec_code = done.returncode
             if stage == _PREPARE:
                 self.identity_change = self.replace_after_prepare
                 if self.after_prepare is not None:
@@ -259,7 +264,7 @@ def _assert_read_and_cleanup(pod: _LocalPod) -> None:
     )
     assert pod.read_modes and set(pod.read_modes) == {0o700}
     assert pod.detached_runtime_dir is not None
-    root = pod.detached_runtime_dir / "harbor-kubernetes"
+    root = pod.detached_runtime_dir / Path(_STATE_ROOT).name
     assert root.is_dir() and not root.is_symlink()
     assert root.stat().st_uid == os.geteuid()
     assert stat.S_IMODE(root.stat().st_mode) == 0o700
@@ -515,6 +520,36 @@ async def test_detached_exec_refuses_a_writable_system_ancestor(
     assert not list(run.iterdir())
 
 
+@pytest.mark.parametrize(
+    ("cause", "message"),
+    [
+        ("missing", "runtime directory is missing"),
+        ("mkdir", "Could not create detached exec state directory"),
+    ],
+)
+async def test_detached_exec_reports_state_root_setup_errors(
+    detached: tuple[KubernetesEnvironment, _LocalPod],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    cause: str,
+    message: str,
+) -> None:
+    environment, pod = detached
+    runtime = pod.detached_runtime_dir
+    assert runtime is not None
+    if cause == "missing":
+        runtime.rmdir()
+    else:
+        _test_executable(tmp_path / "mkdir", "#!/bin/sh\nexit 1\n")
+        monkeypatch.setenv("PATH", f"{tmp_path}{os.pathsep}{os.environ['PATH']}")
+
+    with pytest.raises(RuntimeError, match=message) as failure:
+        await environment.exec("exit 99")
+    assert str(runtime) in str(failure.value)
+    assert pod.stages == [_PREPARE, _CLEANUP]
+    assert not (runtime / Path(_STATE_ROOT).name).exists()
+
+
 @pytest.mark.parametrize("kind", ["file", "symlink", "wrong-mode"])
 async def test_detached_exec_leaves_invalid_command_state_untouched(
     detached: tuple[KubernetesEnvironment, _LocalPod], tmp_path: Path, kind: str
@@ -608,12 +643,29 @@ async def test_detached_exec_refuses_start_routed_to_a_replacement_after_identit
     detached: tuple[KubernetesEnvironment, _LocalPod], tmp_path: Path
 ) -> None:
     environment, pod = detached
-    pod.route_start_to_replacement = True
+    pod.route_stage_to_replacement = _START
     marker = tmp_path / "launched"
     with pytest.raises(KubernetesPodGoneError):
         await asyncio.wait_for(environment.exec(f"touch {shlex.quote(str(marker))}"), 5)
     assert pod.stages == [_PREPARE, _START]
+    assert pod.replacement_exec_code == _STATE_MISSING
     assert not marker.exists()
+    assert not list((tmp_path / "replacement").iterdir())
+
+
+@pytest.mark.parametrize("stage", [_STATUS, _READ], ids=["status", "read"])
+async def test_detached_exec_rechecks_identity_when_an_exec_lands_on_missing_state(
+    detached: tuple[KubernetesEnvironment, _LocalPod], tmp_path: Path, stage: str
+) -> None:
+    environment, pod = detached
+    pod.route_stage_to_replacement = stage
+    with pytest.raises(KubernetesPodGoneError) as failure:
+        await asyncio.wait_for(environment.exec("printf out"), 5)
+
+    assert f"{environment.pod_name} in {environment.namespace}" in str(failure.value)
+    assert pod.replacement_exec_code == _STATE_MISSING
+    assert pod.stages[-1] == stage
+    assert _CANCEL not in pod.stages and _CLEANUP not in pod.stages
     assert not list((tmp_path / "replacement").iterdir())
 
 
@@ -835,23 +887,69 @@ def _assert_child_terminated(ready: Path, term: Path, pod: _LocalPod) -> None:
     assert pod.state is not None and not pod.state.exists()
 
 
+@pytest.mark.parametrize("removed", ["directory", "directory-and-receiver", "root"])
 async def test_detached_exec_reports_missing_state_and_signals_the_confirmed_group(
     detached: tuple[KubernetesEnvironment, _LocalPod],
     stubborn_child: tuple[str, Path, Path],
+    tmp_path: Path,
+    removed: str,
 ) -> None:
     environment, pod = detached
     command, ready, term = stubborn_child
+    leader_term = tmp_path / "leader-saw-term"
+    term_handler = shlex.join(["touch", str(leader_term)]) + "; exit 0"
+    command = f"trap {shlex.quote(term_handler)} TERM; {command}"
     pod.on_first_status = lambda: _wait_for_file(ready)
 
     def remove_state() -> None:
         assert pod.state is not None
-        shutil.rmtree(pod.state)
+        if removed == "root":
+            shutil.rmtree(pod.state.parent)
+        else:
+            shutil.rmtree(pod.state)
+            if removed == "directory-and-receiver":
+                pod.state.with_suffix(".receiver").rmdir()
 
     pod.on_running = remove_state
     with pytest.raises(RuntimeError, match="state directory disappeared"):
-        await asyncio.wait_for(environment.exec(command), 5)
-    assert term.exists(), "the original group did not receive SIGTERM"
-    assert _CANCEL in pod.stages and pod.stages[-1] == _CLEANUP
+        await asyncio.wait_for(environment.exec(command, user="root"), 5)
+    assert leader_term.exists(), "the group leader did not run its TERM handler"
+    _assert_child_terminated(ready, term, pod)
+    assert pod.stages[-1] == _CLEANUP
+    _assert_permit_removed(pod)
+
+
+@pytest.mark.parametrize("confirmed", [False, True], ids=["unconfirmed", "mismatched"])
+async def test_detached_exec_does_not_signal_after_losing_state_without_valid_proof(
+    detached: tuple[KubernetesEnvironment, _LocalPod],
+    stubborn_child: tuple[str, Path, Path],
+    confirmed: bool,
+) -> None:
+    environment, pod = detached
+    command, ready, term = stubborn_child
+
+    def remove_root() -> None:
+        assert pod.state is not None
+        shutil.rmtree(pod.state.parent)
+
+    def before_status() -> None:
+        _wait_for_file(ready)
+        if not confirmed:
+            remove_root()
+            return
+        assert pod.state is not None
+        started = pod.state / "started"
+        pgid, start_time = started.read_text(encoding="ascii").split()
+        started.write_text(f"{pgid} {int(start_time) + 1}\n", encoding="ascii")
+        pod.on_running = remove_root
+
+    pod.on_first_status = before_status
+    with pytest.raises(RuntimeError, match="state directory disappeared"):
+        await asyncio.wait_for(environment.exec(command, user="root"), 5)
+
+    assert not term.exists()
+    assert _running(int(ready.read_text(encoding="ascii")))
+    assert pod.stages[-1] == _CLEANUP
     _assert_permit_removed(pod)
 
 
