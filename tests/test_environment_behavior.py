@@ -799,10 +799,12 @@ async def test_a_uid_with_no_account_never_runs_the_command(
     environment = _environment(tmp_path, FakeCluster())
     await environment.start(False)
 
-    unassigned = await environment.exec(f"touch {marker}", user=2**31 - 7)
-    assigned = await environment.exec("printf ran", user=os.getuid())
+    unassigned = await environment.exec(
+        f"touch {marker}", user=2**31 - 7, timeout_sec=120
+    )
+    assigned = await environment.exec("printf ran", user=os.getuid(), timeout_sec=120)
     with pytest.raises(ValueError):
-        await environment.exec(f"touch {marker}", user="")
+        await environment.exec(f"touch {marker}", user="", timeout_sec=120)
 
     assert unassigned.return_code != 0
     assert str(2**31 - 7) in (unassigned.stderr or "")

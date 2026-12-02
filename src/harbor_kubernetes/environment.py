@@ -31,6 +31,7 @@ from typing import (
     cast,
     override,
 )
+from uuid import uuid4
 
 from harbor.environments.base import BaseEnvironment, ExecResult
 from harbor.environments.capabilities import (
@@ -50,7 +51,14 @@ from kubernetes import config as k8s_config
 from kubernetes.config.incluster_config import SERVICE_TOKEN_FILENAME
 from kubernetes.config.kube_config import KUBE_CONFIG_DEFAULT_LOCATION, KubeConfigMerger
 from kubernetes.stream import ws_client
+from urllib3.exceptions import HTTPError
+from websocket import (
+    WebSocketAddressException,
+    WebSocketConnectionClosedException,
+    WebSocketTimeoutException,
+)
 
+from harbor_kubernetes._kube_exec import bounded_websocket_call
 from harbor_kubernetes.network_policy import (
     CILIUM_POLICY_GROUP,
     CILIUM_POLICY_KIND,
@@ -67,6 +75,13 @@ from harbor_kubernetes.network_policy import (
     validated_pod_labels,
 )
 from harbor_kubernetes.transport import (
+    DETACHED_CANCEL_SCRIPT,
+    DETACHED_CLEANUP_SCRIPT,
+    DETACHED_GROUP_SCRIPT,
+    DETACHED_READ_SCRIPT,
+    DETACHED_START_SCRIPT,
+    DETACHED_STATUS_SCRIPT,
+    DETACHED_SUPERVISOR_SCRIPT,
     DIRECTORY_PATH_EXIT,
     DOWNLOAD_DIR_SCRIPT,
     DOWNLOAD_FILE_SCRIPT,
@@ -92,6 +107,23 @@ LOOPBACK_NAMESERVER: Final = "127.0.0.1"
 RUNNER_RESOLV_CONF: Final = Path("/etc/resolv.conf")
 K8S_NAME_MAX_LENGTH: Final = 63
 COMPOSE_FILE_NAME: Final = "docker-compose.yaml"
+DETACHED_ATTEMPT_TIMEOUT_SEC: float = 5.0
+DETACHED_POLL_INTERVAL_SEC: float = 1.0
+DETACHED_START_TIMEOUT_SEC: float = 15.0
+DETACHED_KILL_GRACE_SEC: float = 1.0
+DETACHED_CLIENT_SLACK_SEC: float = 15.0
+_ATTACHED_TIMEOUT_MAX_SEC: Final = 120
+_DETACHED_READ_BYTES: Final = 4 * 1024 * 1024
+_DETACHED_RETRY_ATTEMPTS: Final = 3
+_DETACHED_ATTEMPT_ERRORS = (
+    OSError,
+    HTTPError,
+    WebSocketAddressException,
+    WebSocketConnectionClosedException,
+    WebSocketTimeoutException,
+    KubernetesExecStreamClosedError,
+    k8s_client.ApiException,
+)
 POD_START_FAILURES: Final[frozenset[str]] = frozenset(
     {
         "ErrImagePull",
@@ -252,6 +284,20 @@ def _resource_version(live: object) -> str:
 type ExecOpener = Callable[[str, str, list[str], bool], ExecStream]
 
 
+class BoundedExecOpener(Protocol):
+    """An opener that can bound connection and response reads for detached stages."""
+
+    def __call__(
+        self,
+        pod: str,
+        namespace: str,
+        command: list[str],
+        stdin: bool,
+        *,
+        attempt_timeout_sec: float,
+    ) -> ExecStream: ...
+
+
 @dataclass(frozen=True)
 class KubernetesApis:
     """The Kubernetes APIs one environment instance uses."""
@@ -358,10 +404,53 @@ def egress_probe(target: str) -> str:
     )
 
 
-async def _finish_file_work(work: asyncio.Task[object]) -> None:
-    """Wait until a worker has finished using a file borrowed from its caller."""
-    # Cancellation cannot stop the thread. Keep the file open through further
-    # cancellations too, and leave any worker error with the original await.
+def _retryable_detached_error(error: Exception) -> bool:
+    if not isinstance(error, k8s_client.ApiException):
+        return True
+    status = error.status
+    return status in (0, 408, 429) or (status is not None and 500 <= status < 600)
+
+
+def _as_detached_command(
+    script: str, user: str | int | None, timeout_sec: int | None
+) -> str:
+    if user == "":
+        raise ValueError("an empty user names no account: `su ''` would be root")
+    if user is not None and user not in ("root", 0):
+        missing = (
+            f"uid {user} has no account in this image"
+            if isinstance(user, int)
+            else f"user {user!r} has no account in this image"
+        )
+        script = (
+            f"record=$(getent passwd -- {shlex.quote(str(user))}) "
+            f"|| {{ echo {shlex.quote(missing)} >&2; exit 1; }}; "
+            "IFS=: read -r account password uid gid gecos home shell <<EOF\n"
+            "$record\nEOF\n"
+            'exec setpriv --reuid="$uid" --regid="$gid" --init-groups -- '
+            'env HOME="$home" SHELL=/bin/bash USER="$account" LOGNAME="$account" '
+            f"sh -c {shlex.quote(script)}"
+        )
+    if timeout_sec is not None:
+        # GNU timeout becomes the existing group leader, so both its timeout
+        # and a separate exec's signals reach the same group.
+        script = (
+            f"exec timeout -k {TIMEOUT_KILL_AFTER_SEC} {timeout_sec} "
+            f"sh -c {shlex.quote(script)}"
+        )
+    return script
+
+
+def _timed_out_result(timeout_sec: int | None) -> ExecResult:
+    return ExecResult(
+        stdout=None,
+        stderr=f"Command timed out after {timeout_sec} seconds",
+        return_code=TIMEOUT_EXIT_CODE,
+    )
+
+
+async def _finish_task(work: asyncio.Task[object]) -> None:
+    """Wait through repeated cancellation and leave errors with the original await."""
     while not work.done():
         with contextlib.suppress(asyncio.CancelledError):
             await asyncio.wait({work})
@@ -374,7 +463,7 @@ async def _run_file_work(operation: Callable[[], None]) -> None:
     try:
         await asyncio.shield(work)
     except asyncio.CancelledError:
-        await _finish_file_work(work)
+        await _finish_task(work)
         raise
 
 
@@ -476,13 +565,19 @@ class _ExecStreamHandoff:
         namespace: str,
         command: list[str],
         stdin: bool,
+        attempt_timeout_sec: float | None,
     ) -> ExecStream:
         """Run ``open_exec``, then publish its stream or start its close.
 
         The stream goes to ``_run``. If ``abandon`` gave it up first, this instead starts
         its close on a dedicated thread and returns without waiting for the close.
         """
-        exec_stream = open_exec(pod, namespace, command, stdin)
+        if attempt_timeout_sec is None:
+            exec_stream = open_exec(pod, namespace, command, stdin)
+        else:
+            exec_stream = cast(BoundedExecOpener, open_exec)(
+                pod, namespace, command, stdin, attempt_timeout_sec=attempt_timeout_sec
+            )
         with self._lock:
             abandoned = self._abandoned
             if not abandoned:
@@ -666,14 +761,27 @@ class KubernetesEnvironment(BaseEnvironment):
         rest_client = k8s_client.ApiClient(configuration)
 
         def open_exec(
-            pod: str, namespace: str, command: list[str], stdin: bool
+            pod: str,
+            namespace: str,
+            command: list[str],
+            stdin: bool,
+            *,
+            attempt_timeout_sec: float | None = None,
         ) -> ExecStream:
             # The generated method rejects capture_all as a keyword. Configure
             # the WebSocket request on this exec's own client instead.
             exec_client = k8s_client.ApiClient(configuration)
-            exec_client.request = partial(
-                ws_client.websocket_call, configuration, binary=True, capture_all=False
-            )
+            if attempt_timeout_sec is None:
+                exec_client.request = partial(
+                    ws_client.websocket_call,
+                    configuration,
+                    binary=True,
+                    capture_all=False,
+                )
+            else:
+                exec_client.request = partial(
+                    bounded_websocket_call, configuration, attempt_timeout_sec
+                )
             api = k8s_client.CoreV1Api(exec_client)
             return cast(
                 ws_client.WSClient,
@@ -1041,9 +1149,20 @@ class KubernetesEnvironment(BaseEnvironment):
             "uid": uid,
         }
 
-    async def _read_pod(self) -> k8s_client.V1Pod | None:
+    async def _read_pod(
+        self, *, attempt_timeout_sec: float | None = None
+    ) -> k8s_client.V1Pod | None:
         apis = await self._apis()
         try:
+            if attempt_timeout_sec is not None and isinstance(
+                apis.pods, k8s_client.CoreV1Api
+            ):
+                return await asyncio.to_thread(
+                    apis.pods.read_namespaced_pod,
+                    name=self.pod_name,
+                    namespace=self.namespace,
+                    _request_timeout=attempt_timeout_sec,
+                )
             return await asyncio.to_thread(
                 apis.pods.read_namespaced_pod,
                 name=self.pod_name,
@@ -1201,6 +1320,7 @@ class KubernetesEnvironment(BaseEnvironment):
         stdout_sink: BinaryIO | None = None,
         stderr_sink: BinaryIO | None = None,
         client_timeout_sec: float | None = None,
+        attempt_timeout_sec: float | None = None,
     ) -> tuple[int, bytes, bytes]:
         apis = await self._apis()
         handoff = _ExecStreamHandoff()
@@ -1212,6 +1332,7 @@ class KubernetesEnvironment(BaseEnvironment):
                 self.namespace,
                 argv,
                 stdin is not None,
+                attempt_timeout_sec,
             )
         except asyncio.CancelledError:
             handoff.abandon()
@@ -1252,8 +1373,260 @@ class KubernetesEnvironment(BaseEnvironment):
                 await _close_on_own_thread(exec_stream)
             finally:
                 if file_work is not None:
-                    await _finish_file_work(file_work)
+                    await _finish_task(file_work)
         return return_code(exec_stream), stdout, stderr
+
+    async def _detached_identity(self) -> tuple[str, str]:
+        pod = await asyncio.wait_for(
+            self._read_pod(attempt_timeout_sec=DETACHED_ATTEMPT_TIMEOUT_SEC),
+            DETACHED_ATTEMPT_TIMEOUT_SEC,
+        )
+        if pod is None:
+            raise KubernetesPodGoneError(
+                f"Pod {self.pod_name} no longer exists in {self.namespace}"
+            )
+        uid = pod.metadata.uid if pod.metadata is not None else None
+        containers = pod.status.container_statuses if pod.status is not None else None
+        container_id = next(
+            (c.container_id for c in containers or () if c.name == CONTAINER_NAME), None
+        )
+        if not uid or not container_id:
+            raise KubernetesPodGoneError(
+                f"Pod {self.pod_name} in {self.namespace} has no running main container"
+            )
+        return uid, container_id
+
+    async def _detached_stage(
+        self,
+        identity: tuple[str, str] | None,
+        directory: str,
+        stage: str,
+        script: str,
+        *args: str,
+        stdout_sink: BinaryIO | None = None,
+        stderr_sink: BinaryIO | None = None,
+    ) -> tuple[bytes, bytes]:
+        # The first identity read is immediately before the one start attempt.
+        # Never address a detached directory or PGID in a replacement container.
+        if identity is not None and await self._detached_identity() != identity:
+            raise KubernetesPodGoneError(
+                f"Pod {self.pod_name} or its main container was replaced in {self.namespace}"
+            )
+        code, stdout, stderr = await self._run(
+            ["sh", "-c", script, f"harbor-detach-{stage}", directory, *args],
+            stdout_sink=stdout_sink,
+            stderr_sink=stderr_sink,
+            attempt_timeout_sec=DETACHED_ATTEMPT_TIMEOUT_SEC,
+        )
+        if code:
+            raise RuntimeError(
+                f"Detached exec {stage} failed (exit {code}): {decode_output(stderr).strip()}"
+            )
+        return stdout, stderr
+
+    async def _detached_status(
+        self, identity: tuple[str, str], directory: str
+    ) -> tuple[int, int, int]:
+        loop = asyncio.get_running_loop()
+        start_deadline: float | None = loop.time() + DETACHED_START_TIMEOUT_SEC
+        diagnostic = b""
+        failures = 0
+        last_error: Exception | None = None
+        while True:
+            try:
+                async with asyncio.timeout_at(start_deadline):
+                    stdout, stderr = await self._detached_stage(
+                        identity, directory, "status", DETACHED_STATUS_SCRIPT
+                    )
+            except _DETACHED_ATTEMPT_ERRORS as error:
+                if not _retryable_detached_error(error):
+                    raise
+                last_error = error
+                failures += 1
+                if start_deadline is None and failures >= _DETACHED_RETRY_ATTEMPTS:
+                    raise RuntimeError(
+                        "Lost detached exec status after retries"
+                    ) from error
+            else:
+                failures = 0
+                if stdout == b"running\n":
+                    start_deadline = None
+                elif stdout:
+                    code, stdout_size, stderr_size = map(int, stdout.split())
+                    return code, stdout_size, stderr_size
+                elif start_deadline is None:
+                    raise RuntimeError("Detached exec lost its start mark")
+                elif stderr:
+                    diagnostic = stderr
+            pause = DETACHED_POLL_INTERVAL_SEC
+            if start_deadline is not None:
+                remaining = start_deadline - loop.time()
+                if remaining <= 0:
+                    detail = decode_output(diagnostic).strip() or "(no output)"
+                    raise RuntimeError(
+                        f"Detached exec did not publish its start mark; supervisor.stderr: {detail}"
+                    ) from last_error
+                pause = min(pause, remaining)
+            await asyncio.sleep(pause)
+
+    async def _retry_detached_stage(
+        self,
+        identity: tuple[str, str],
+        directory: str,
+        stage: str,
+        script: str,
+        *args: str,
+        stdout_sink: BinaryIO | None = None,
+        stderr_sink: BinaryIO | None = None,
+    ) -> None:
+        sinks = [
+            (sink, sink.tell())
+            for sink in (stdout_sink, stderr_sink)
+            if sink is not None
+        ]
+        for attempt in range(_DETACHED_RETRY_ATTEMPTS):
+            try:
+                await self._detached_stage(
+                    identity,
+                    directory,
+                    stage,
+                    script,
+                    *args,
+                    stdout_sink=stdout_sink,
+                    stderr_sink=stderr_sink,
+                )
+            except _DETACHED_ATTEMPT_ERRORS as error:
+                if not _retryable_detached_error(error):
+                    raise
+                if attempt + 1 == _DETACHED_RETRY_ATTEMPTS:
+                    raise RuntimeError(
+                        f"Lost detached exec {stage} after retries"
+                    ) from error
+                for sink, offset in sinks:
+                    sink.seek(offset)
+                    sink.truncate()
+                await asyncio.sleep(DETACHED_POLL_INTERVAL_SEC)
+            else:
+                return
+
+    async def _detached_output(
+        self, identity: tuple[str, str], directory: str, sizes: tuple[int, int]
+    ) -> tuple[str, str]:
+        # Each read can have an absolute socket receive deadline, regardless of
+        # the total output. Failed reads rewind just that chunk in each file.
+        with (
+            tempfile.TemporaryFile() as stdout,
+            tempfile.TemporaryFile() as stderr,
+        ):
+            for offset in range(0, max(*sizes, 1), _DETACHED_READ_BYTES):
+                counts = tuple(
+                    max(0, min(_DETACHED_READ_BYTES, size - offset)) for size in sizes
+                )
+                await self._retry_detached_stage(
+                    identity,
+                    directory,
+                    "read",
+                    DETACHED_READ_SCRIPT,
+                    str(_DETACHED_READ_BYTES),
+                    str(offset // _DETACHED_READ_BYTES),
+                    *(str(count) for count in counts),
+                    stdout_sink=stdout,
+                    stderr_sink=stderr,
+                )
+            if (stdout.tell(), stderr.tell()) != sizes:
+                raise RuntimeError(
+                    "Detached exec output did not match its recorded size"
+                )
+            stdout.seek(0)
+            stderr.seek(0)
+            return decode_output(stdout.read()), decode_output(stderr.read())
+
+    async def _cleanup_detached(
+        self, identity: tuple[str, str], directory: str, *, cancel: bool
+    ) -> None:
+        async def try_stage(stage: str, script: str, *args: str) -> None:
+            try:
+                await self._retry_detached_stage(
+                    identity, directory, stage, script, *args
+                )
+            except KubernetesPodGoneError:
+                raise
+            except (RuntimeError, *_DETACHED_ATTEMPT_ERRORS) as error:
+                logging.getLogger(__name__).warning(
+                    "Could not %s detached exec %s: %s", stage, directory, error
+                )
+
+        if cancel:
+            await try_stage("cancel", DETACHED_CANCEL_SCRIPT, "TERM")
+            await asyncio.sleep(DETACHED_KILL_GRACE_SEC)
+            await try_stage("cancel", DETACHED_CANCEL_SCRIPT, "KILL")
+        await try_stage("cleanup", DETACHED_CLEANUP_SCRIPT)
+
+    async def _exec_detached(self, script: str, timeout_sec: int | None) -> ExecResult:
+        async def compensate(
+            start: asyncio.Task[tuple[bytes, bytes]], identity: tuple[str, str]
+        ) -> None:
+            # Cancelling the await does not stop the opener's thread. Wait
+            # for the bounded start attempt, then interlock with publication
+            # in the pod; a lost answer cannot trigger a second start.
+            await _finish_task(start)
+            with contextlib.suppress(KubernetesPodGoneError):
+                await self._cleanup_detached(identity, directory, cancel=True)
+
+        client_timeout = (
+            None
+            if timeout_sec is None
+            else timeout_sec + TIMEOUT_KILL_AFTER_SEC + DETACHED_CLIENT_SLACK_SEC
+        )
+        deadline = asyncio.timeout(client_timeout)
+        directory = f"/tmp/harbor-exec-{uuid4().hex}"
+        recovery: tuple[asyncio.Task[tuple[bytes, bytes]], tuple[str, str]] | None = (
+            None
+        )
+        try:
+            async with deadline:
+                identity = await self._detached_identity()
+                start = asyncio.create_task(
+                    self._detached_stage(
+                        None,
+                        directory,
+                        "start",
+                        DETACHED_START_SCRIPT,
+                        DETACHED_SUPERVISOR_SCRIPT,
+                        DETACHED_GROUP_SCRIPT,
+                        script,
+                    )
+                )
+                recovery = start, identity
+                try:
+                    await asyncio.shield(start)
+                except _DETACHED_ATTEMPT_ERRORS as error:
+                    if not _retryable_detached_error(error):
+                        raise
+                code, stdout_size, stderr_size = await self._detached_status(
+                    identity, directory
+                )
+                stdout, stderr = await self._detached_output(
+                    identity, directory, (stdout_size, stderr_size)
+                )
+                await self._cleanup_detached(identity, directory, cancel=False)
+                recovery = None
+            return ExecResult(stdout=stdout, stderr=stderr, return_code=code)
+        except KubernetesPodGoneError:
+            recovery = None
+            raise
+        except TimeoutError:
+            if not deadline.expired():
+                raise
+            return _timed_out_result(timeout_sec)
+        finally:
+            if recovery is not None:
+                cleanup = asyncio.create_task(compensate(*recovery))
+                try:
+                    await asyncio.shield(cleanup)
+                except asyncio.CancelledError:
+                    await _finish_task(cleanup)
+                    raise
 
     def remote_command(
         self,
@@ -1302,12 +1675,17 @@ class KubernetesEnvironment(BaseEnvironment):
         timeout_sec: int | None = None,
         user: str | int | None = None,
     ) -> ExecResult:
+        """Run a command and return both outputs in memory as decoded strings."""
+        cwd = cwd or self.task_env_config.workdir
+        env = self._merge_env(env)
+        user = self._resolve_user(user)
+        if timeout_sec is None or timeout_sec > _ATTACHED_TIMEOUT_MAX_SEC:
+            script = self.remote_command(command, cwd=cwd, env=env)
+            return await self._exec_detached(
+                _as_detached_command(script, user, timeout_sec), timeout_sec
+            )
         script = self.remote_command(
-            command,
-            cwd=cwd or self.task_env_config.workdir,
-            env=self._merge_env(env),
-            user=self._resolve_user(user),
-            timeout_sec=timeout_sec,
+            command, cwd=cwd, env=env, user=user, timeout_sec=timeout_sec
         )
         client_timeout = (
             None if not timeout_sec else timeout_sec + TIMEOUT_KILL_AFTER_SEC + 15
@@ -1317,11 +1695,7 @@ class KubernetesEnvironment(BaseEnvironment):
                 ["sh", "-c", script], client_timeout_sec=client_timeout
             )
         except TimeoutError:
-            return ExecResult(
-                stdout=None,
-                stderr=f"Command timed out after {timeout_sec} seconds",
-                return_code=TIMEOUT_EXIT_CODE,
-            )
+            return _timed_out_result(timeout_sec)
         return ExecResult(
             stdout=decode_output(stdout), stderr=decode_output(stderr), return_code=code
         )

@@ -11,6 +11,7 @@ from harbor.models.task.config import EnvironmentConfig, NetworkMode, NetworkPol
 from harbor.models.trial.config import ServiceVolumeConfig
 from harbor.models.trial.paths import TrialPaths
 from kubernetes import client as k8s_client
+from websocket import WebSocketTimeoutException
 
 from harbor_kubernetes.environment import KubernetesApis, KubernetesEnvironment
 from harbor_kubernetes.network_policy import (
@@ -44,9 +45,16 @@ type Answer = Callable[[list[str]], tuple[int, bytes, bytes]]
 class FakeExecStream:
     """A Kubernetes exec websocket that runs the provider's shell protocol locally."""
 
-    def __init__(self, argv: list[str], answer: Answer | None) -> None:
+    def __init__(
+        self,
+        argv: list[str],
+        answer: Answer | None,
+        *,
+        attempt_timeout_sec: float | None = None,
+    ) -> None:
         self.argv: list[str] = argv
         self.answer: Answer | None = answer
+        self.attempt_timeout_sec: float | None = attempt_timeout_sec
         self.stdin: bytearray = bytearray()
         self.open: bool = True
         self.channels: dict[int, bytes] = {}
@@ -71,13 +79,18 @@ class FakeExecStream:
         if not self.open:
             return
         if self.answer is None:
-            complete = subprocess.run(
-                self.argv,
-                input=bytes(self.stdin),
-                capture_output=True,
-                check=False,
-                timeout=120,
-            )
+            try:
+                complete = subprocess.run(
+                    self.argv,
+                    input=bytes(self.stdin),
+                    capture_output=True,
+                    check=False,
+                    timeout=self.attempt_timeout_sec or 120,
+                )
+            except subprocess.TimeoutExpired as error:
+                if self.attempt_timeout_sec is None:
+                    raise
+                raise WebSocketTimeoutException("Fake exec read timed out") from error
             self.status, stdout, stderr = (
                 complete.returncode,
                 complete.stdout,
@@ -182,6 +195,7 @@ class FakeCluster:
                     ready=waiting is None,
                     restart_count=0,
                     state=k8s_client.V1ContainerState(waiting=waiting),
+                    container_id="containerd://fake-main" if not waiting else None,
                 )
             ],
         )
@@ -348,11 +362,27 @@ class FakeCluster:
     def open_exec(
         self, pod: str, namespace: str, command: list[str], stdin: bool
     ) -> FakeExecStream:
+        return self.open_exec_bounded(pod, namespace, command, stdin)
+
+    def open_exec_bounded(
+        self,
+        pod: str,
+        namespace: str,
+        command: list[str],
+        stdin: bool,
+        *,
+        attempt_timeout_sec: float | None = None,
+    ) -> FakeExecStream:
+        """Open a local shell stream with the detached operation's read bound."""
         del namespace, stdin
         if pod not in self.pods:
             raise _not_found()
-        probe = "/dev/tcp/" in command[-1]
-        return FakeExecStream(command, self._answer_probe if probe else None)
+        probe = len(command) == 3 and "/dev/tcp/" in command[-1]
+        return FakeExecStream(
+            command,
+            self._answer_probe if probe else None,
+            attempt_timeout_sec=attempt_timeout_sec,
+        )
 
 
 def network_policy(mode: NetworkMode) -> NetworkPolicy:
@@ -381,6 +411,13 @@ def fake_environment(
     """Build *environment_class* against *cluster* with fast polling for tests."""
     environment_dir = tmp_path / "task" / "environment"
     environment_dir.mkdir(parents=True, exist_ok=True)
+    # Existing subclasses can override the four-argument attached opener. A
+    # subclass that also handles detached stages accepts their timeout keyword.
+    opener = (
+        cluster.open_exec_bounded
+        if type(cluster).open_exec is FakeCluster.open_exec
+        else cluster.open_exec
+    )
     environment = environment_class(
         environment_dir=environment_dir,
         environment_name="task-7",
@@ -403,7 +440,7 @@ def fake_environment(
         ephemeral_storage_limit=ephemeral_storage_limit,
         allow_public_network=allow_public_network,
         cluster_dns_ip=cluster_dns_ip,
-        apis=KubernetesApis(cluster, cluster, cluster.open_exec),
+        apis=KubernetesApis(cluster, cluster, opener),
     )
     environment.POLL_INTERVAL_SEC = 0.0
     environment.POLICY_PROBE_INTERVAL_SEC = 0.0

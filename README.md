@@ -23,6 +23,16 @@ server does not hold the event loop. When a command is cancelled while its exec 
 opening, the stream that opens later is closed the same way, even after the event loop
 has ended.
 
+Commands with no timeout or a timeout over 120 seconds run detached in the main
+container. A lost exec connection does not stop the command: the runner reconnects
+to check its status and read its output. The task image needs Bash, GNU coreutils,
+and `setsid` and `flock` from util-linux. Running a detached command as a non-root
+user also needs `setpriv` from util-linux. The container opens the command's input
+and output files in a root-only directory under `/tmp` before changing users.
+On cancellation or a client timeout, the runner sends SIGTERM and then SIGKILL
+to the command's process group and removes the directory if the same container
+is still reachable. A timeout of 120 seconds or less uses one attached exec.
+
 The package has no dependency on a particular Harbor host. It works with a normal
 `harbor run` from a machine that has Kubernetes credentials, as well as from a service
 running inside a cluster.
@@ -145,6 +155,15 @@ policy while it runs, confirms the completed environment setup that includes the
 package's convergence wait, and makes its `tests/test.sh` fail if TCP to the
 package's cluster-DNS address on port 53 remains reachable. The test output prints
 each trial's wall time.
+
+To prove detached exec from inside the cluster, run the following in a Kubernetes
+Job using the `harbor-runner` ServiceAccount. It needs permission to create, get
+and delete pods and open pod exec streams in its namespace. The test uses
+`ubuntu:24.04` by default and does not need an admin kubeconfig or Cilium.
+
+```bash
+uv run --no-sync pytest -q --e2e-in-cluster tests/e2e/test_detach_incluster.py
+```
 
 ## Development
 

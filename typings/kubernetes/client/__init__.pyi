@@ -2,6 +2,15 @@ from collections.abc import Callable, Mapping
 from datetime import datetime
 
 class Configuration:
+    host: str
+    verify_ssl: bool
+    ssl_ca_cert: str | None
+    assert_hostname: bool | str | None
+    cert_file: str | None
+    key_file: str | None
+    tls_server_name: str | None
+    proxy: str | None
+    proxy_headers: dict[str, str] | None
     def __init__(self) -> None: ...
 
 class ApiClient:
@@ -146,6 +155,7 @@ class V1ContainerStatus:
     image_id: str
     ready: bool
     restart_count: int
+    container_id: str | None
     state: V1ContainerState | None
     def __init__(
         self,
@@ -155,6 +165,7 @@ class V1ContainerStatus:
         image_id: str,
         ready: bool,
         restart_count: int,
+        container_id: str | None = None,
         state: V1ContainerState | None = None,
     ) -> None: ...
 
@@ -222,7 +233,9 @@ class CoreV1Api:
     api_client: ApiClient
     def __init__(self, api_client: ApiClient | None = None) -> None: ...
     def create_namespaced_pod(self, namespace: str, body: V1Pod) -> V1Pod: ...
-    def read_namespaced_pod(self, name: str, namespace: str) -> V1Pod: ...
+    def read_namespaced_pod(
+        self, name: str, namespace: str, *, _request_timeout: float | None = None
+    ) -> V1Pod: ...
     def delete_namespaced_pod(
         self, name: str, namespace: str, *, body: V1DeleteOptions | None = None
     ) -> object: ...

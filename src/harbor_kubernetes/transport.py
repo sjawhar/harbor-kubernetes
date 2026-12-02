@@ -55,6 +55,84 @@ DOWNLOAD_DIR_SCRIPT = (
     f'[ -d "$1" ] || exit {MISSING_PATH_EXIT}; cd "$1" && exec tar -cf - .'
 )
 
+# The detached supervisor and command each get their own session. Only the
+# command's group can be signalled; the supervisor must survive to write status.
+DETACHED_START_SCRIPT = r"""
+command -v setsid >/dev/null || { echo 'Detached exec requires setsid in the task image' >&2; exit 1; }
+command -v flock >/dev/null || { echo 'Detached exec requires flock in the task image' >&2; exit 1; }
+workdir=$PWD
+mask=$(umask)
+# mkdir may preserve an inherited set-group-ID bit even with -m.
+mkdir -m 700 -- "$1" && chmod g-s -- "$1" && cd -- "$1" || exit
+umask 077
+: > stdin || exit
+setsid sh -c "$2" harbor-detach-supervisor "$3" "$4" "$workdir" "$mask" \
+    < stdin > supervisor.stderr 2>&1 &
+"""
+
+DETACHED_SUPERVISOR_SCRIPT = r"""
+setsid --wait sh -c "$1" harbor-detach-group "$2" "$3" "$4"
+code=$?
+{
+    printf '%s\n' "$code"
+    stat -c '%s' stdout stderr
+} > status.tmp && mv -T -- status.tmp status
+"""
+
+DETACHED_GROUP_SCRIPT = r"""
+# Publish from inside the established process group. Cancel and cleanup use
+# the same lock, so either they see this PGID or this group cannot run the task.
+(
+    flock -x 9 || exit
+    [ ! -e cancelled ] || exit 1
+    : > stdout && : > stderr &&
+        printf '%s\n' "$$" > started.tmp && mv -T -- started.tmp started
+) 9>>lock || exit
+exec < stdin > stdout 2> stderr
+cd -- "$2" && umask "$3" && exec sh -c "$1"
+"""
+
+DETACHED_STATUS_SCRIPT = r"""
+if [ -f "$1/started" ]; then
+    if [ -f "$1/status" ]; then
+        cat -- "$1/status"
+    else
+        printf 'running\n'
+    fi
+elif [ -f "$1/supervisor.stderr" ]; then
+    head -c 65536 -- "$1/supervisor.stderr" >&2
+fi
+"""
+
+DETACHED_READ_SCRIPT = r"""
+cd -- "$1" || exit
+if [ "$4" -ne 0 ]; then
+    dd if=stdout bs="$2" skip="$3" iflag=count_bytes count="$4" status=none || exit
+fi
+if [ "$5" -ne 0 ]; then
+    dd if=stderr bs="$2" skip="$3" iflag=count_bytes count="$5" status=none >&2
+fi
+"""
+
+DETACHED_CANCEL_SCRIPT = r"""
+cd -- "$1" 2>/dev/null || exit 0
+umask 077
+(
+    flock -x -w 1 9 && : > cancelled || exit
+    if [ -f started ]; then
+        read -r pgid < started || exit
+        case "$pgid" in ''|0*|*[!0-9]*) exit 1 ;; esac
+        bash -c 'kill -s "$1" -- "-$2" 2>/dev/null || :' harbor-detach-signal "$2" "$pgid"
+    fi
+) 9>>lock
+"""
+
+DETACHED_CLEANUP_SCRIPT = r"""
+cd -- "$1" 2>/dev/null || exit 0
+umask 077
+(flock -x -w 1 9 && : > cancelled && rm -rf -- "$1") 9>>lock
+"""
+
 
 class KubernetesExecStreamClosedError(RuntimeError):
     """Raised when an exec stream closes without reporting a command status."""

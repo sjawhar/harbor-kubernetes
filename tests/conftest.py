@@ -71,15 +71,15 @@ def pytest_collection_modifyitems(
 ) -> None:
     """Keep real-cluster tests out of normal local and CI unit runs."""
     for item in items:
-        if "e2e" in item.keywords and not config.getoption("--e2e"):
+        if item.get_closest_marker("e2e") is not None and not config.getoption("--e2e"):
             item.add_marker(
                 pytest.mark.skip(
                     reason="pass --e2e --kube-context CONTEXT to run real-cluster E2E"
                 )
             )
-        if "e2e_in_cluster" in item.keywords and not config.getoption(
-            "--e2e-in-cluster"
-        ):
+        if item.get_closest_marker(
+            "e2e_in_cluster"
+        ) is not None and not config.getoption("--e2e-in-cluster"):
             item.add_marker(
                 pytest.mark.skip(reason="pass --e2e-in-cluster from a Kubernetes pod")
             )
