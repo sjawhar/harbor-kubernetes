@@ -419,26 +419,36 @@ async def test_detached_incluster_matches_attached_nonroot_user_workdir_and_env(
         )
 
 
+@pytest.mark.parametrize(
+    ("command", "cwd"),
+    [
+        ("env | LC_ALL=C sort; umask; ulimit -a", "/tmp"),
+        ("echo unreachable", "/root"),
+    ],
+    ids=["environment-and-limits", "unreadable-cwd"],
+)
 async def test_detached_incluster_keeps_the_attached_nonroot_environment_and_limits(
     harbor_runner_pod: tuple[KubernetesEnvironment, KubernetesApis],
+    command: str,
+    cwd: str,
 ) -> None:
-    """A non-root detached command sees the environment an attached command sees.
+    """A non-root detached command gets what the same attached command gets.
 
-    The attached path switches user with ``su``, whose PAM session sets variables
-    and limits (on ubuntu:24.04: LANG, MAIL, PATH and the open-file limit). The
-    detached path must give the command the same ones, whatever its timeout.
+    The attached path switches user with ``su -s /bin/bash``: bash runs the
+    cd/env wrapper, and su's PAM session sets variables and limits (on
+    ubuntu:24.04: LANG, MAIL, PATH and the open-file limit). The detached path
+    must give the same environment, limits, outputs and exit code, whatever the
+    command's timeout.
     """
     environment, _ = harbor_runner_pod
-    command = "env | LC_ALL=C sort; umask; ulimit -a"
     results = [
         await asyncio.wait_for(
-            environment.exec(command, cwd="/tmp", user="nobody", timeout_sec=timeout),
+            environment.exec(command, cwd=cwd, user="nobody", timeout_sec=timeout),
             30,
         )
         for timeout in (120, _LONG_SEC)
     ]
     attached, detached = results
-    assert attached.return_code == 0, attached.stderr
     assert (detached.stdout, detached.stderr, detached.return_code) == (
         attached.stdout,
         attached.stderr,
