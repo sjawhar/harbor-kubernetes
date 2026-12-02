@@ -2,15 +2,15 @@
 
 from __future__ import annotations
 
-import os
-import shlex
 import subprocess
 from pathlib import Path
 
 from harbor_kubernetes._detached_exec import (
-    _PATH_ASSIGNMENTS,
     _PATHS,  # pyright: ignore[reportPrivateUsage]
-    _STATE_ROOT,
+    STATE_ROOT,
+)
+from harbor_kubernetes.testing import (
+    _remap_detached_path_assignments,  # pyright: ignore[reportPrivateUsage]
 )
 
 # The lease renames the private permit into place after the directory test of
@@ -31,16 +31,11 @@ def test_prepare_wait_accepts_a_permit_renamed_in_between_its_checks(
 ) -> None:
     root = tmp_path / "root"
     runtime = root / "run"
-    state = runtime / _STATE_ROOT.rsplit("/", 1)[1]
+    state = runtime / Path(STATE_ROOT).name
     for path, mode in ((root, 0o755), (runtime, 0o755), (state, 0o700)):
         path.mkdir()
         path.chmod(mode)
-    assignments = (
-        f"system_root={shlex.quote(str(root))}\n"
-        + f"runtime_root={shlex.quote(str(runtime))}\n"
-        + f"trusted_uid={os.geteuid()}\n"
-    )
-    script = _PATHS.replace(_PATH_ASSIGNMENTS, assignments, 1)
+    script = _remap_detached_path_assignments(_PATHS, runtime)
     directory = state / "harbor-exec-permit-race"
 
     done = subprocess.run(

@@ -52,13 +52,18 @@ save the result or the command directory disappears, the runner reports an error
 If a status or output read finds no state, the runner checks whether the pod or
 main container was replaced before it reports missing state.
 
-On cancellation or a client timeout, the runner sends SIGTERM and then SIGKILL
-to the original process group when it can confirm the signal is safe. If the
-state files disappeared, the runner first checks the leader's process group and
-start time against the start mark it already read. If SIGTERM ends the leader,
-the runner sends SIGKILL only if it can still identify a member of that group.
-The runner does not signal a group it cannot identify. It removes any remaining
-command state in the original container when the paths are safe to use.
+On cancellation or a client timeout, the runner checks the pod and main
+container before each signal request. Once it has the start mark, the signal
+script uses only the recorded process identities and `/proc`. It does not need
+the command directory, the state root, `/run`, or the supervisor.
+
+Before SIGTERM, the runner takes a snapshot of group members. The SIGTERM
+request refreshes the snapshot, and the runner keeps the earlier one in case
+the reply is lost. The runner waits for the grace period locally before it
+requests SIGKILL. Either signal requires a matching group leader or, if the
+leader is gone, a recorded member with the same PID, start time, session, and
+process group. Cleanup is separate and removes state only through validated
+paths. It leaves unsafe paths alone.
 
 The package has no dependency on a particular Harbor host. It works with a normal
 `harbor run` from a machine that has Kubernetes credentials, as well as from a service

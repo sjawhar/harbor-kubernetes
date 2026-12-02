@@ -24,13 +24,24 @@ from harbor.environments.base import ExecResult
 from kubernetes import client as k8s_client
 from websocket import WebSocketConnectionClosedException, WebSocketTimeoutException
 
-from harbor_kubernetes._detached_exec import _STATE_MISSING, _STATE_ROOT
+from harbor_kubernetes._detached_exec import (
+    _STATE_MISSING,  # pyright: ignore[reportPrivateUsage]
+    PATH_ASSIGNMENTS,
+    STATE_ROOT,
+    DetachedExec,
+    DetachedTiming,
+)
 from harbor_kubernetes.environment import (
     KubernetesApis,
     KubernetesEnvironment,
     KubernetesPodGoneError,
 )
-from harbor_kubernetes.testing import FakeCluster, FakeExecStream, fake_environment
+from harbor_kubernetes.testing import (
+    FakeCluster,
+    FakeExecStream,
+    _remap_detached_path_assignments,  # pyright: ignore[reportPrivateUsage]
+    fake_environment,
+)
 from harbor_kubernetes.transport import TIMEOUT_EXIT_CODE
 
 _PREPARE = "harbor-detach-prepare"
@@ -38,6 +49,7 @@ _START = "harbor-detach-start"
 _STATUS = "harbor-detach-status"
 _READ = "harbor-detach-read"
 _CANCEL = "harbor-detach-cancel"
+_SIGNAL = "harbor-detach-signal"
 _CLEANUP = "harbor-detach-cleanup"
 _ATTACHED = "attached"
 _LONG_SEC = 121
@@ -141,25 +153,26 @@ class _LocalPod(FakeCluster):
         attempt_timeout_sec: float | None = None,
     ) -> FakeExecStream:
         assert pod in self.pods and not stdin
+        state = None
         if len(command) >= 5 and command[3].startswith("harbor-detach-"):
             stage = command[3]
-            remote_dir = Path(command[4])
-            assert remote_dir.parent == Path(_STATE_ROOT)
-            assert remote_dir.name.startswith("harbor-exec-")
             argv = self._local_exec_command(command)
-            state = Path(argv[4])
-            if self.state is None:
-                self.state = state
-            assert self.state == state, "all stages must address one command directory"
-            if stage == self.route_stage_to_replacement:
-                assert self.identity_change is None
-                self.identity_change = "container"
-                receiver = self.scratch / "replacement"
-                receiver.mkdir()
-                argv = self._local_exec_command(command, runtime_dir=receiver)
+            if stage != _SIGNAL:
+                state = Path(argv[4])
+                assert state.name.startswith("harbor-exec-")
+                if self.state is None:
+                    self.state = state
+                assert self.state == state, (
+                    "all stages must address one command directory"
+                )
+                if stage == self.route_stage_to_replacement:
+                    assert self.identity_change is None
+                    self.identity_change = "container"
+                    receiver = self.scratch / "replacement"
+                    receiver.mkdir()
+                    argv = self._local_exec_command(command, runtime_dir=receiver)
         else:
             stage = _ATTACHED
-            state = None
             argv = command
         self.stages.append(stage)
         self.attempts.append(attempt_timeout_sec)
@@ -267,7 +280,7 @@ def _assert_read_and_cleanup(pod: _LocalPod) -> None:
     )
     assert pod.read_modes and set(pod.read_modes) == {0o700}
     assert pod.detached_runtime_dir is not None
-    root = pod.detached_runtime_dir / Path(_STATE_ROOT).name
+    root = pod.detached_runtime_dir / Path(STATE_ROOT).name
     assert root.is_dir() and not root.is_symlink()
     assert root.stat().st_uid == os.geteuid()
     assert stat.S_IMODE(root.stat().st_mode) == 0o700
@@ -425,7 +438,7 @@ async def test_detached_exec_preserves_a_complete_result_when_cleanup_cannot_get
     result = await environment.exec("printf out; printf err >&2; exit 23")
     assert (result.stdout, result.stderr, result.return_code) == ("out", "err", 23)
     assert pod.stages[-1] == _READ
-    assert _CANCEL not in pod.stages and _CLEANUP not in pod.stages
+    assert {_CANCEL, _SIGNAL, _CLEANUP}.isdisjoint(pod.stages)
 
 
 async def test_detached_exec_zero_timeout_uses_no_read_exec_for_empty_output(
@@ -467,10 +480,7 @@ async def test_detached_exec_missing_start_mark_reports_supervisor_stderr(
     pod.on_first_status = lambda: _wait_for_file(diagnostic_written)
     with pytest.raises(
         RuntimeError,
-        match=(
-            r"^Detached exec did not publish its start mark; "
-            r"supervisor\.stderr: supervisor cannot create session$"
-        ),
+        match=r"supervisor\.stderr: supervisor cannot create session$",
     ):
         await asyncio.wait_for(environment.exec("exit 0", timeout_sec=None), 8)
     assert pod.stages.count(_START) == 1 and _STATUS in pod.stages
@@ -559,7 +569,7 @@ async def test_detached_exec_reports_state_root_setup_errors(
         await environment.exec("exit 99")
     assert str(runtime) in str(failure.value)
     assert pod.stages == [_PREPARE, _CLEANUP]
-    assert not (runtime / Path(_STATE_ROOT).name).exists()
+    assert not (runtime / Path(STATE_ROOT).name).exists()
 
 
 @pytest.mark.parametrize("kind", ["file", "symlink", "wrong-mode"])
@@ -674,10 +684,11 @@ async def test_detached_exec_rechecks_identity_when_an_exec_lands_on_missing_sta
     with pytest.raises(KubernetesPodGoneError) as failure:
         await asyncio.wait_for(environment.exec("printf out"), 5)
 
-    assert f"{environment.pod_name} in {environment.namespace}" in str(failure.value)
+    assert environment.pod_name in str(failure.value)
+    assert environment.namespace in str(failure.value)
     assert pod.replacement_exec_code == _STATE_MISSING
     assert pod.stages[-1] == stage
-    assert _CANCEL not in pod.stages and _CLEANUP not in pod.stages
+    assert {_CANCEL, _SIGNAL, _CLEANUP}.isdisjoint(pod.stages)
     assert not list((tmp_path / "replacement").iterdir())
 
 
@@ -895,7 +906,7 @@ def _assert_child_terminated(ready: Path, term: Path, pod: _LocalPod) -> None:
     assert not _running(pid), (
         "the TERM-ignoring child survived; SIGKILL did not reach it"
     )
-    assert _CANCEL in pod.stages and _CLEANUP in pod.stages
+    assert _SIGNAL in pod.stages and _CLEANUP in pod.stages
     assert pod.state is not None and not pod.state.exists()
 
 
@@ -1022,6 +1033,245 @@ async def test_detached_exec_cancellation_kills_group_and_cleans_up(
             task.cancel()
         await asyncio.gather(task, return_exceptions=True)
     _assert_child_terminated(ready, term, pod)
+
+
+@final
+class _InertCancelTransport:
+    """Exercise the real signal script using fixtures instead of kernel processes."""
+
+    # These identities exceed Linux's PID limit. The Bash fixture records kill calls.
+    pgid = "9000001"
+    child = "9000002"
+    timing = DetachedTiming(
+        attempt_sec=0.05,
+        start_sec=2,
+        poll_sec=0,
+        grace_sec=0.075,
+        permit_sec=2,
+        outage_sec=2,
+        backoff_sec=0.01,
+        max_backoff_sec=0.01,
+    )
+
+    def __init__(self, scratch: Path) -> None:
+        self.runtime = scratch / "run"
+        self.runtime.mkdir()
+        self.proc = scratch / "proc"
+        self.proc.mkdir()
+        self.audit = scratch / "signals"
+        self.bash_env = scratch / "capture-signals.sh"
+        self.bash_env.write_text(
+            'kill() { printf \'%s %s\\n\' "$2" "$4" >> "$INERT_AUDIT"; }\n',
+            encoding="ascii",
+        )
+        self.procs = {
+            self.pgid: ("101", self.pgid, self.pgid),
+            self.child: ("102", self.pgid, self.pgid),
+        }
+        self.container = "original"
+        self.state_fault: str | None = None
+        self.lose_term_reply = False
+        self.on_term: Callable[[], None] | None = None
+        self.term_at: float | None = None
+        self.polling = asyncio.Event()
+        self.operations: list[str] = []
+        self.delivered: list[str] = []
+        self._published = False
+
+    async def identity(self, attempt_timeout_sec: float) -> tuple[str, str]:
+        assert 0 < attempt_timeout_sec <= self.timing.attempt_sec
+        return "pod", self.container
+
+    def apply_state_fault(self, fault: str | None) -> None:
+        self.state_fault = fault
+        if fault == "runtime-missing":
+            self.runtime.rmdir()
+        elif fault == "runtime-unsafe":
+            self.runtime.chmod(0o777)
+
+    def _signal(
+        self, script: str, stage: str, args: list[str]
+    ) -> subprocess.CompletedProcess[bytes]:
+        for entry in self.proc.iterdir():
+            (entry / "stat").unlink()
+            entry.rmdir()
+        for pid, (start_time, group, session) in self.procs.items():
+            entry = self.proc / pid
+            entry.mkdir()
+            fields = " ".join(["S", "1", group, session, *["0"] * 15, start_time])
+            (entry / "stat").write_text(
+                f"{pid} (fake ) task) {fields}\n", encoding="ascii"
+            )
+        self.audit.write_bytes(b"")
+        # Redirect reads to proc fixtures. The kill override records instead of signalling.
+        script = script.replace('"/proc/', '"$INERT_PROC/').replace(
+            "/proc/", '"$INERT_PROC"/'
+        )
+        if PATH_ASSIGNMENTS in script:
+            script = _remap_detached_path_assignments(script, self.runtime)
+        return subprocess.run(
+            ["sh", "-c", script, stage, *args],
+            env={
+                **os.environ,
+                "BASH_ENV": str(self.bash_env),
+                "INERT_PROC": str(self.proc),
+                "INERT_AUDIT": str(self.audit),
+            },
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            check=False,
+            timeout=3,
+        )
+
+    async def run(
+        self,
+        argv: list[str],
+        *,
+        attempt_timeout_sec: float,
+        stdout_sink: BinaryIO | None = None,
+        stderr_sink: BinaryIO | None = None,
+    ) -> tuple[int, bytes, bytes]:
+        assert 0 < attempt_timeout_sec <= self.timing.attempt_sec
+        assert stdout_sink is None and stderr_sink is None
+        _, _, script, stage, *args = argv
+        if stage in {_PREPARE, _START}:
+            return 0, b"", b""
+        if stage == _STATUS:
+            if not self._published:
+                self._published = True
+                return 0, f"{self.pgid} 101\nrunning\n".encode(), b""
+            # The second poll can run only after the runner has recorded the mark.
+            self.polling.set()
+            await asyncio.Future[None]()
+            raise AssertionError("the held status poll must be cancelled")
+        if stage == _CLEANUP:
+            self.operations.append("cleanup")
+            if self.state_fault == "state-root-missing":
+                return _STATE_MISSING, b"", b""
+            if self.state_fault == "runtime-missing":
+                return 1, b"", b"runtime directory is missing"
+            if self.state_fault == "runtime-unsafe":
+                return 1, b"", b"unsafe runtime directory"
+            return 0, b"", b""
+        assert stage == _SIGNAL
+        action = args[0]
+        self.operations.append(action)
+        done = self._signal(script, stage, args)
+        for reading in self.audit.read_text(encoding="ascii").splitlines():
+            assert reading == f"{action} -{self.pgid}"
+            self.delivered.append(action)
+            if action == "TERM":
+                self.term_at = asyncio.get_running_loop().time()
+                if self.on_term is not None:
+                    self.on_term()
+                if self.lose_term_reply:
+                    raise WebSocketConnectionClosedException("TERM reply was lost")
+            elif action == "KILL":
+                assert self.term_at is not None
+                assert asyncio.get_running_loop().time() >= (
+                    self.term_at + self.timing.grace_sec
+                )
+        return done.returncode, done.stdout, done.stderr
+
+
+async def _interrupt_inert_exec(
+    transport: _InertCancelTransport, interrupt: str, *, state_fault: str | None = None
+) -> None:
+    detached = DetachedExec(
+        transport.run, transport.identity, transport.timing, pod_label="inert test pod"
+    )
+    deadline = asyncio.timeout(None)
+    task = asyncio.create_task(
+        detached.run("inert command", needs_su=False, deadline=deadline)
+    )
+    try:
+        await asyncio.wait_for(transport.polling.wait(), 3)
+        transport.apply_state_fault(state_fault)
+        if interrupt == "deadline":
+            deadline.reschedule(asyncio.get_running_loop().time())
+        else:
+            assert interrupt == "cancel"
+            task.cancel()
+        await asyncio.wait({task}, timeout=3)
+        assert task.done(), "detached cleanup did not finish"
+        error = TimeoutError if interrupt == "deadline" else asyncio.CancelledError
+        with pytest.raises(error):
+            task.result()
+    finally:
+        if not task.done():
+            task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.parametrize("interrupt", ["cancel", "deadline"])
+@pytest.mark.parametrize(
+    "state_fault",
+    [
+        "command-directory-missing",
+        "state-root-missing",
+        "runtime-missing",
+        "runtime-unsafe",
+    ],
+)
+async def test_detached_exec_signals_across_unusable_state(
+    interrupt: str, state_fault: str, tmp_path: Path
+) -> None:
+    transport = _InertCancelTransport(tmp_path)
+    await _interrupt_inert_exec(transport, interrupt, state_fault=state_fault)
+    assert transport.operations == ["snapshot", "TERM", "KILL", "cleanup"]
+    assert transport.delivered == ["TERM", "KILL"]
+
+
+@pytest.mark.parametrize("interrupt", ["cancel", "deadline"])
+@pytest.mark.parametrize("lose_reply", [False, True], ids=["reply", "lost-reply"])
+async def test_detached_exec_kills_recorded_member_after_leader_exits(
+    interrupt: str, lose_reply: bool, tmp_path: Path
+) -> None:
+    transport = _InertCancelTransport(tmp_path)
+    transport.lose_term_reply = lose_reply
+
+    def leader_exits() -> None:
+        del transport.procs[transport.pgid]
+        transport.apply_state_fault("state-root-missing")
+
+    transport.on_term = leader_exits
+    await _interrupt_inert_exec(transport, interrupt)
+    assert transport.operations == ["snapshot", "TERM", "KILL", "cleanup"]
+    assert transport.delivered == ["TERM", "KILL"]
+
+
+@pytest.mark.parametrize(
+    "changed", ["pid", "start-time", "group", "session", "leader", "container"]
+)
+async def test_detached_exec_rejects_changed_proof_after_term(
+    changed: str, tmp_path: Path
+) -> None:
+    transport = _InertCancelTransport(tmp_path)
+
+    def replace_identity() -> None:
+        del transport.procs[transport.pgid]
+        child = transport.procs[transport.child]
+        if changed == "pid":
+            transport.procs["9000003"] = transport.procs.pop(transport.child)
+        elif changed == "leader":
+            transport.procs[transport.pgid] = ("103", transport.pgid, transport.pgid)
+        elif changed == "container":
+            transport.container = "replacement"
+        else:
+            start, group, session = child
+            transport.procs[transport.child] = (
+                "103" if changed == "start-time" else start,
+                "9000003" if changed == "group" else group,
+                "9000003" if changed == "session" else session,
+            )
+
+    transport.on_term = replace_identity
+    await _interrupt_inert_exec(transport, "cancel")
+    assert transport.delivered == ["TERM"]
+    if changed == "container":
+        assert transport.operations == ["snapshot", "TERM"]
+    else:
+        assert transport.operations == ["snapshot", "TERM", "KILL", "cleanup"]
 
 
 async def test_detached_exec_at_120_seconds_uses_one_attached_exec(

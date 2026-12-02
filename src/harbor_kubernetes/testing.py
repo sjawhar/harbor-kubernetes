@@ -15,7 +15,7 @@ from harbor.models.trial.paths import TrialPaths
 from kubernetes import client as k8s_client
 from websocket import WebSocketTimeoutException
 
-from harbor_kubernetes._detached_exec import _PATH_ASSIGNMENTS, _STATE_ROOT
+from harbor_kubernetes._detached_exec import PATH_ASSIGNMENTS, STATE_ROOT
 from harbor_kubernetes.environment import KubernetesApis, KubernetesEnvironment
 from harbor_kubernetes.network_policy import (
     CiliumNetworkPolicyManifest,
@@ -43,6 +43,16 @@ POLICY: Final = f"{POD}-sandbox-egress"
 POD_UID: Final = "0f6c2a8e-5d1b-4f7a-9c3e-2b8d4a6f1e90"
 
 type Answer = Callable[[list[str]], tuple[int, bytes, bytes]]
+
+
+def _remap_detached_path_assignments(script: str, runtime_dir: Path) -> str:
+    assert PATH_ASSIGNMENTS in script, "Detached script has no paths"
+    assignments = (
+        f"system_root={shlex.quote(str(runtime_dir.parent))}\n"
+        f"runtime_root={shlex.quote(str(runtime_dir))}\n"
+        f"trusted_uid={os.geteuid()}\n"
+    )
+    return script.replace(PATH_ASSIGNMENTS, assignments, 1)
 
 
 class FakeExecStream:
@@ -372,7 +382,10 @@ class FakeCluster:
     def _local_exec_command(
         self, command: list[str], *, runtime_dir: Path | None = None
     ) -> list[str]:
-        if len(command) < 5 or not command[3].startswith("harbor-detach-"):
+        if len(command) < 4 or not command[3].startswith("harbor-detach-"):
+            return command
+        if command[3] == "harbor-detach-signal":
+            assert PATH_ASSIGNMENTS not in command[2], "Signal script must be pathless"
             return command
         runtime_dir = runtime_dir or self.detached_runtime_dir
         if runtime_dir is None:
@@ -380,14 +393,8 @@ class FakeCluster:
                 "Local detached exec requires a fake pod runtime directory"
             )
         remote = Path(command[4])
-        assert remote.parent == Path(_STATE_ROOT)
-        assert _PATH_ASSIGNMENTS in command[2], "Detached script has no paths"
-        assignments = (
-            f"system_root={shlex.quote(str(runtime_dir.parent))}\n"
-            f"runtime_root={shlex.quote(str(runtime_dir))}\n"
-            f"trusted_uid={os.geteuid()}\n"
-        )
-        script = command[2].replace(_PATH_ASSIGNMENTS, assignments, 1)
+        assert remote.parent == Path(STATE_ROOT)
+        script = _remap_detached_path_assignments(command[2], runtime_dir)
         local = runtime_dir / remote.parent.name / remote.name
         return [*command[:2], script, command[3], str(local), *command[5:]]
 

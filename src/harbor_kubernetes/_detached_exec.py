@@ -29,25 +29,15 @@ from harbor_kubernetes.transport import (
     decode_output,
 )
 
-__all__ = [
-    "ContainerIdentity",
-    "DetachedExec",
-    "DetachedTiming",
-    "_PATH_ASSIGNMENTS",
-    "_STATE_MISSING",
-    "_STATE_ROOT",
-    "with_detached_timeout",
-]
-
 _PERMIT_LOST: Final = 46
 _STATE_MISSING: Final = 47
 _READ_BYTES: Final = 4 * 1024 * 1024
 _RUNTIME_ROOT: Final = "/run"
 _STATE_DIR_NAME: Final = "harbor-kubernetes"
-_STATE_ROOT: Final = f"{_RUNTIME_ROOT}/{_STATE_DIR_NAME}"
+STATE_ROOT: Final = f"{_RUNTIME_ROOT}/{_STATE_DIR_NAME}"
 _LOG = logging.getLogger(__name__)
 
-_PATH_ASSIGNMENTS: Final = (
+PATH_ASSIGNMENTS: Final = (
     f"system_root=/\nruntime_root={_RUNTIME_ROOT}\ntrusted_uid=0\n"
 )
 _MISSING = r"""
@@ -58,7 +48,7 @@ missing() { printf 'Detached exec requires %s in the task image\n' "$1" >&2; exi
 # through an ancestor writable by the task user.
 _PATHS = (
     _MISSING
-    + _PATH_ASSIGNMENTS
+    + PATH_ASSIGNMENTS
     + f"permit_lost={_PERMIT_LOST}\nstate_missing={_STATE_MISSING}\n"
     + f'state_root="$runtime_root/{_STATE_DIR_NAME}"\n'
     + r"""
@@ -232,12 +222,16 @@ group_member_start_time() {
     local pid="$1" pgid="$2" line
     IFS= read -r line 2>/dev/null < "/proc/$pid/stat" || return 1
     set -- ${line##*) }
-    [ "$3" = "$pgid" ] && [ "$4" = "$pgid" ] && [ -n "${20}" ] || return 1
+    [ "$3" = "$pgid" ] && [ "$4" = "$pgid" ] || return 1
+    case "${20}" in ''|*[!0-9]*) return 1 ;; esac
     member_start_time=${20}
 }
 leader_start_time() {
     valid_pgid "$1" && group_member_start_time "$1" "$1" || return 1
     printf '%s\n' "$member_start_time"
+}
+leader_matches() {
+    group_member_start_time "$1" "$1" && [ "$member_start_time" = "$2" ]
 }
 """
 
@@ -306,71 +300,50 @@ if private_dir "$permit"; then
 fi
 """
 
-_SIGNAL_GROUP = r"""
-require_group_proof() {
-    valid_pgid "$1" || exit 1
-    case "$2" in ''|*[!0-9]*) exit 1 ;; esac
-}
-signal_group() {
-    bash -c 'kill -s "$1" -- "-$2" 2>/dev/null || :' harbor-detach-signal "$1" "$2"
-}
-"""
-
-_CANCEL = (
+_REVOKE_UNCONFIRMED = (
     _EXISTING_ROOT
-    + _GROUP_IDENTITY
-    + _SIGNAL_GROUP
     + _REVOKE
     + r"""
-signal_recorded_group() {
-    local sig="$1" pgid="$2" start_time="$3" live
-    require_group_proof "$pgid" "$start_time"
-    live=$(leader_start_time "$pgid" 2>/dev/null) || live=
-    if [ "$live" != "$start_time" ]; then
-        # The protected start mark and receiver still identify this group after
-        # its leader exits. A different leader in /proc is never safe to signal.
-        [ ! -e "/proc/$pgid/stat" ] || return 0
-    fi
-    signal_group "$sig" "$pgid"
-}
-
 if private_dir "$directory"; then
     cd -- "$directory" || exit
     umask 077
     (
         flock -x -w 1 9 && rm -f -- stdin || exit
         if [ -f started ] && private_dir "$receiver"; then
-            read -r pgid start_time < started || exit
-            [ -z "$3" ] || { [ "$pgid" = "$3" ] && [ "$start_time" = "$4" ]; } || exit 1
-            signal_recorded_group "$2" "$pgid" "$start_time"
-        elif [ -n "$3" ]; then
-            exit "$state_missing"
+            cat -- started
         fi
     ) 9>>lock
-elif [ -n "$3" ]; then
-    exit "$state_missing"
 fi
 """
 )
 
-# The runner has already seen a start mark, but the files are gone. Check the
-# live leader before signaling. If TERM takes out the leader, a member observed
-# before TERM can prove the same session and group survived the grace period.
+# Once the runner has the mark, neither signal needs the launch or output state.
 _CANCEL_CONFIRMED = (
-    _PATHS
-    + _GROUP_IDENTITY
-    + _SIGNAL_GROUP
-    + r"""
-pgid=$3
-start_time=$4
-require_group_proof "$pgid" "$start_time"
-[ "$(leader_start_time "$pgid")" = "$start_time" ] || exit 0
-if [ "$2" = KILL ]; then
-    signal_group KILL "$pgid"
-    exit
-fi
+    "exec bash -c "
+    + shlex.quote(
+        _GROUP_IDENTITY
+        + r"""
+signal_group() {
+    kill -s "$1" -- "-$pgid" 2>/dev/null || :
+}
 
-members=$(
+group_matches() {
+    local member pid
+    leader_matches "$pgid" "$start_time" && return 0
+    [ ! -e "/proc/$pgid" ] || return 1
+    for member; do
+        pid=${member%:*}
+        [ "$pid" != "$member" ] || continue
+        if valid_pgid "$pid" && group_member_start_time "$pid" "$pgid" &&
+           [ "$member_start_time" = "${member#*:}" ] && [ ! -e "/proc/$pgid" ]; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+snapshot_members() {
+    local path pid
     for path in /proc/[0-9]*/stat; do
         pid=${path%/stat}
         pid=${pid##*/}
@@ -378,23 +351,37 @@ members=$(
             printf '%s:%s\n' "$pid" "$member_start_time"
         fi
     done
-)
-[ "$(leader_start_time "$pgid")" = "$start_time" ] || exit 0
-signal_group TERM "$pgid"
-sleep "$5" || exit
-if [ "$(leader_start_time "$pgid")" = "$start_time" ]; then
-    signal_group KILL "$pgid"
-elif [ ! -e "/proc/$pgid/stat" ]; then
-    for member in $members; do
-        if group_member_start_time "${member%:*}" "$pgid" &&
-           [ "$member_start_time" = "${member#*:}" ]; then
-            signal_group KILL "$pgid"
-            break
+}
+
+action=$1
+pgid=$2
+start_time=$3
+shift 3
+valid_pgid "$pgid" || exit 1
+case "$start_time" in ''|*[!0-9]*) exit 1 ;; esac
+
+case "$action" in
+    snapshot|TERM)
+        group_matches "$@" || exit 0
+        members=$(snapshot_members)
+        group_matches "$@" || exit 0
+        if [ "$action" = TERM ]; then
+            signal_group TERM
         fi
-    done
-fi
+        printf '%s' "$members"
+        ;;
+    KILL)
+        if group_matches "$@"; then
+            signal_group KILL
+        fi
+        ;;
+    *) exit 1 ;;
+esac
 """
+    )
+    + ' "$0" "$@"'
 )
+
 
 _CLEANUP = (
     _EXISTING_ROOT
@@ -471,6 +458,27 @@ class _Group:
     pgid: int
     start_time: int
 
+    @classmethod
+    def from_mark(cls, mark: bytes) -> _Group:
+        pgid, start_time = map(int, mark.split())
+        if pgid <= 1 or start_time < 0:
+            raise RuntimeError("Detached exec published an invalid process group")
+        return cls(pgid, start_time)
+
+
+def _member_proofs(reply: bytes) -> tuple[str, ...]:
+    proofs: list[str] = []
+    for token in reply.splitlines():
+        pid, _, start_time = token.partition(b":")
+        if (
+            pid.isdigit()
+            and not pid.startswith(b"0")
+            and pid != b"1"
+            and start_time.isdigit()
+        ):
+            proofs.append(token.decode("ascii"))
+    return tuple(proofs)
+
 
 def with_detached_timeout(script: str, timeout_sec: int | None) -> str:
     if timeout_sec is None:
@@ -506,7 +514,7 @@ class DetachedExec:
         self._timing = timing
         self._pod_label = pod_label
         self._identity: ContainerIdentity | None = None
-        self._directory = f"{_STATE_ROOT}/harbor-exec-{uuid4().hex}"
+        self._directory = f"{STATE_ROOT}/harbor-exec-{uuid4().hex}"
         self._group: _Group | None = None
 
     def _attempt(self, deadline: float | None) -> float:
@@ -533,7 +541,7 @@ class DetachedExec:
         stderr_sink: BinaryIO | None = None,
     ) -> _Response:
         code, stdout, stderr = await self._run(
-            ["sh", "-c", script, f"harbor-detach-{stage}", self._directory, *args],
+            ["sh", "-c", script, f"harbor-detach-{stage}", *args],
             stdout_sink=stdout_sink,
             stderr_sink=stderr_sink,
             attempt_timeout_sec=self._attempt(deadline),
@@ -575,10 +583,7 @@ class DetachedExec:
 
     def _record_status(self, stdout: bytes, stderr: bytes) -> _Completion | None:
         mark, _, status = stdout.partition(b"\n")
-        pgid, start_time = map(int, mark.split())
-        if pgid <= 1 or start_time < 0:
-            raise RuntimeError("Detached exec published an invalid process group")
-        group = _Group(pgid, start_time)
+        group = _Group.from_mark(mark)
         if self._group is not None and self._group != group:
             raise RuntimeError("Detached exec process group changed")
         self._group = group
@@ -595,7 +600,9 @@ class DetachedExec:
 
     async def _send_start(self, script: str, deadline: float) -> Exception | None:
         try:
-            await self._exchange(deadline, "start", _START, _SUPERVISOR, _GROUP, script)
+            await self._exchange(
+                deadline, "start", _START, self._directory, _SUPERVISOR, _GROUP, script
+            )
         except (_PermitLostError, _StateMissingError):
             # A pod can change between the GET and the exec. Start still needs
             # the permit in its actual receiver; refresh identity on rejection.
@@ -617,7 +624,7 @@ class DetachedExec:
                 while True:
                     try:
                         stdout, stderr = await self._checked_exchange(
-                            attempt_end, "status", _STATUS
+                            attempt_end, "status", _STATUS, self._directory
                         )
                     except _StateMissingError:
                         if start_error is None:
@@ -698,7 +705,9 @@ class DetachedExec:
     async def _wait_completed(self, deadline: float | None) -> _Completion:
         while True:
             await asyncio.sleep(self._timing.poll_sec)
-            stdout, stderr = await self._retry(deadline, "status", _STATUS)
+            stdout, stderr = await self._retry(
+                deadline, "status", _STATUS, self._directory
+            )
             if not stdout:
                 raise RuntimeError("Detached exec lost its start mark")
             completion = self._record_status(stdout, stderr)
@@ -717,6 +726,7 @@ class DetachedExec:
                     deadline,
                     "read",
                     _READ,
+                    self._directory,
                     str(_READ_BYTES),
                     str(offset // _READ_BYTES),
                     str(max(0, min(_READ_BYTES, stdout_size - offset))),
@@ -732,43 +742,71 @@ class DetachedExec:
             return await run_file_work(partial(_decode_files, stdout, stderr))
 
     async def _cleanup(self, *, cancel: bool) -> None:
-        async def best_effort(stage: str, script: str, *args: str) -> bool:
-            """Return False only if the original container reported missing state."""
+        budget = 2 * self._timing.attempt_sec
+
+        async def best_effort(
+            stage: str, script: str, *args: str, retry: bool = True
+        ) -> bytes:
             # Use a fresh, short budget even when the caller's deadline expired.
             try:
-                await self._retry(
-                    None, stage, script, *args, outage_sec=2 * self._timing.attempt_sec
-                )
+                if retry:
+                    stdout, _ = await self._retry(
+                        None, stage, script, *args, outage_sec=budget
+                    )
+                else:
+                    async with asyncio.timeout(budget):
+                        stdout, _ = await self._checked_exchange(
+                            None, stage, script, *args
+                        )
             except KubernetesPodGoneError:
                 raise
             except _StateMissingError:
-                return False
+                return b""
             except (RuntimeError, *_ATTEMPT_ERRORS) as error:
                 _LOG.warning(
                     "Could not %s detached exec %s: %s", stage, self._directory, error
                 )
-            return True
+                return b""
+            return stdout
 
         try:
             if cancel:
                 group = self._group
-                proof = (str(group.pgid), str(group.start_time)) if group else ("", "")
-                if await best_effort("cancel", _CANCEL, "TERM", *proof):
-                    await asyncio.sleep(self._timing.grace_sec)
-                    if (
-                        not await best_effort("cancel", _CANCEL, "KILL", *proof)
-                        and group is not None
-                    ):
-                        await best_effort("cancel", _CANCEL_CONFIRMED, "KILL", *proof)
-                elif group is not None:
-                    await best_effort(
-                        "cancel",
+                if group is None:
+                    mark = await best_effort(
+                        "cancel", _REVOKE_UNCONFIRMED, self._directory
+                    )
+                    if mark:
+                        try:
+                            group = _Group.from_mark(mark)
+                        except (ValueError, RuntimeError) as error:
+                            _LOG.warning("Invalid detached exec start mark: %s", error)
+                if group is not None:
+                    proof = (str(group.pgid), str(group.start_time))
+                    # The TERM exec refreshes the snapshot. Keep an earlier
+                    # copy in case TERM runs but its exec reply is lost.
+                    backup = await best_effort(
+                        "signal", _CANCEL_CONFIRMED, "snapshot", *proof
+                    )
+                    backup_members = _member_proofs(backup)
+                    fresh = await best_effort(
+                        "signal",
                         _CANCEL_CONFIRMED,
                         "TERM",
                         *proof,
-                        str(self._timing.grace_sec),
+                        *backup_members,
+                        retry=False,
                     )
-            await best_effort("cleanup", _CLEANUP)
+                    await asyncio.sleep(self._timing.grace_sec)
+                    members = dict.fromkeys((*_member_proofs(fresh), *backup_members))
+                    await best_effort(
+                        "signal",
+                        _CANCEL_CONFIRMED,
+                        "KILL",
+                        *proof,
+                        *members,
+                    )
+            await best_effort("cleanup", _CLEANUP, self._directory)
         except KubernetesPodGoneError:
             # A replacement has none of this invocation's state. In particular,
             # losing the pod here must not discard an already complete result.
@@ -788,6 +826,7 @@ class DetachedExec:
                     end,
                     "prepare",
                     _PREPARE,
+                    self._directory,
                     str(self._timing.permit_sec),
                     "yes" if needs_su else "no",
                     str(self._timing.attempt_sec),
