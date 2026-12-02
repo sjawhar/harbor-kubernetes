@@ -219,13 +219,23 @@ uv run pytest -n 4 -q
 uv run --with harbor==0.23.0 pytest -n 4 -q
 ```
 
-For the transfer memory acceptance check, use Linux with `VmHWM` in
+For the transfer memory acceptance check, use native Linux with `VmHWM` in
 `/proc/self/status`. The check runs all four transfers in separate processes, one
 at a time. Each must stay under 64 MiB of peak resident memory growth and preserve
-the byte counts and digests. Sampled `VmRSS` is diagnostic only. Set `TMPDIR` to
-a disk with room for the fixtures and transfer staging files.
+the byte counts and digests. Sampled `VmRSS` is diagnostic only.
+
+The default payload is 256 MiB per transfer. Set `HARBOR_TRANSFER_MIB` for a
+whole number of MiB or `HARBOR_TRANSFER_BYTES` for an exact byte count.
+`HARBOR_TRANSFER_BYTES` takes precedence if you set both.
+
+Set `TMPDIR` to disk-backed storage with room for three copies of the payload
+plus tar and filesystem overhead. Allow at least 25 GiB free for the 8.06 GB run.
+Each method has a watchdog of 180 seconds per started GiB, including 180 seconds
+for sizes up to 1 GiB. The 8.06 GB run allows 24 minutes per method. If you set
+a Job deadline, allow time for all four method limits plus setup and cleanup.
 
 ```bash
 HARBOR_MEMORY_REQUIRE_VMHWM=1 uv run --no-sync pytest -q -s -k memory
 HARBOR_MEMORY_REQUIRE_VMHWM=1 HARBOR_TRANSFER_MIB=1024 uv run --no-sync pytest -q -s -k memory
+HARBOR_MEMORY_REQUIRE_VMHWM=1 HARBOR_TRANSFER_BYTES=8060000000 uv run --no-sync pytest -q -s -k memory
 ```

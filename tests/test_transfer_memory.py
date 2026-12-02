@@ -1,4 +1,4 @@
-"""Measure each public transfer in a fresh Linux process at HARBOR_TRANSFER_MIB (default 256)."""
+"""Measure each public transfer in a fresh Linux process (256 MiB by default)."""
 
 from __future__ import annotations
 
@@ -24,6 +24,7 @@ from harbor_kubernetes.testing import NAMESPACE, POD, FakeCluster, fake_environm
 
 _FRAME_BYTES = 64 * 1024
 _KIB_PER_MIB = 1024
+_GIB_BYTES = 1024**3
 _LIMIT_KIB = 64 * _KIB_PER_MIB
 _METHODS = ("upload_file", "upload_dir", "download_file", "download_dir")
 _MEMBER = "nested/payload.bin"
@@ -260,8 +261,16 @@ async def _measure(method: str, root: Path, size: int) -> tuple[int, str]:
 
 @pytest.mark.skipif(sys.platform != "linux", reason="measures peak Linux RSS")
 def test_transfer_memory() -> None:
-    mib = int(os.environ.get("HARBOR_TRANSFER_MIB", "256"))
-    assert mib > 0, "HARBOR_TRANSFER_MIB must be positive"
+    if "HARBOR_TRANSFER_BYTES" in os.environ:
+        size = int(os.environ["HARBOR_TRANSFER_BYTES"])
+        assert size > 0, "HARBOR_TRANSFER_BYTES must be positive"
+    else:
+        mib = int(os.environ.get("HARBOR_TRANSFER_MIB", "256"))
+        assert mib > 0, "HARBOR_TRANSFER_MIB must be positive"
+        size = mib * 1024**2
+
+    started_gib = (size + _GIB_BYTES - 1) // _GIB_BYTES
+    timeout_sec = 180 * started_gib
     require_peak = os.environ.get("HARBOR_MEMORY_REQUIRE_VMHWM") == "1"
     measurements: list[str] = []
     failures = 0
@@ -270,16 +279,18 @@ def test_transfer_memory() -> None:
         with tempfile.TemporaryDirectory(prefix=f"harbor-{method}-") as scratch:
             try:
                 run = subprocess.run(
-                    [sys.executable, __file__, method, scratch, str(mib * 1024**2)],
+                    [sys.executable, __file__, method, scratch, str(size)],
                     capture_output=True,
                     text=True,
                     check=False,
-                    timeout=180,
+                    timeout=timeout_sec,
                     env={**os.environ, "TMPDIR": scratch},
                 )
             except subprocess.TimeoutExpired:
                 failures += 1
-                measurements.append(f"{method}: subprocess did not finish within 180 s")
+                measurements.append(
+                    f"{method}: subprocess did not finish within {timeout_sec} s"
+                )
                 continue
             if run.returncode != 0:
                 failures += 1
@@ -303,7 +314,7 @@ def test_transfer_memory() -> None:
                 f"{method}: {growth / _KIB_PER_MIB:.2f} MiB peak RSS growth via {counter}"
                 + f" ({verdict}; required <64 MiB)"
             )
-    report = f"{mib} MiB per transfer:\n" + "\n".join(measurements)
+    report = f"{size} bytes per transfer:\n" + "\n".join(measurements)
     print(report)
     assert failures == 0, report
 
