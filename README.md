@@ -27,8 +27,11 @@ has ended.
 
 Commands with no timeout (including `timeout_sec=0`) or a timeout over 120 seconds
 run detached in the main container. A lost exec connection does not stop the
-command. The runner reconnects to check its status and read its output. A
-positive timeout of 120 seconds or less uses one attached exec.
+command. The runner reconnects to check its status and read its output. The
+connection and HTTP upgrade are time-bounded. Each complete WebSocket frame
+renews the read timeout, so output can take longer than one interval to arrive.
+An idle connection or an incomplete frame that takes too long still times out.
+A positive timeout of 120 seconds or less uses one attached exec.
 
 Detached exec needs Bash, GNU coreutils (`dd iflag=count_bytes`, `mv -T`, and
 `stat -c`), and util-linux `setsid --wait` and `flock -E/-w`. For non-root
@@ -68,6 +71,7 @@ uv add 'harbor-kubernetes[harbor] @ git+https://github.com/sjawhar/harbor-kubern
 ```
 
 It is tested with Harbor 0.23.0 and 0.24.0 on Python 3.12 or newer.
+The Python Kubernetes client must be 30.1.0 or newer for binary WebSocket frames.
 
 ## Job configuration
 
@@ -150,7 +154,8 @@ the task user, and mounts image volumes read-only.
 
 When injecting `KubernetesApis`, supply a four-argument `open_exec` for attached
 commands and transfers. Detached commands also require `open_exec_bounded`, which
-must enforce its `attempt_timeout_sec` for connections and reads.
+must bound connection setup and the wait for each complete WebSocket frame by
+`attempt_timeout_sec`, without imposing a total time limit on responsive reads.
 The injected pod reader must accept `_request_timeout` for bounded identity checks.
 
 ## Real-cluster end-to-end tests

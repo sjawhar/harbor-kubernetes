@@ -508,10 +508,10 @@ def _settle_close(ended: asyncio.Future[None], error: BaseException | None) -> N
 
 
 class _ExecStreamHandoff:
-    """Decides whether ``_run`` or the ``open_exec`` thread starts the stream's close.
+    """Decides whether ``_run`` or the ``open_stream`` thread starts the stream's close.
 
-    A cancellation of ``_run`` does not stop ``open_exec`` on its worker thread, and the
-    event loop can end before ``open_exec`` returns. So the two sides share a lock: a
+    Cancellation of ``_run`` does not stop ``open_stream`` on its worker thread.
+    The event loop can end before the opener returns. The two sides share a lock: a
     cancelled ``_run`` gives the stream up and starts the close of one already published,
     and the worker starts the close of a stream that was given up. Either side only
     starts the close on a dedicated thread; neither calls ``close`` itself or leaves the
@@ -524,7 +524,7 @@ class _ExecStreamHandoff:
         self._abandoned: bool = False
 
     def open(self, open_stream: Callable[[], ExecStream]) -> ExecStream:
-        """Run ``open_exec``, then publish its stream or start its close.
+        """Run ``open_stream``, then publish its stream or start its close.
 
         The stream goes to ``_run``. If ``abandon`` gave it up first, this instead starts
         its close on a dedicated thread and returns without waiting for the close.
@@ -1320,7 +1320,6 @@ class KubernetesEnvironment(BaseEnvironment):
                 exec_stream,
                 stdout_sink=stdout_sink,
                 stderr_sink=stderr_sink,
-                discard_stdout=stdin is not None,
             )
             output: Awaitable[tuple[bytes, bytes]] = collected
             if stdout_sink is not None or stderr_sink is not None:
@@ -1455,10 +1454,11 @@ class KubernetesEnvironment(BaseEnvironment):
         size: int,
         *script_args: str,
     ) -> None:
-        with tempfile.TemporaryFile() as stderr:
+        with Path(os.devnull).open("wb") as stdout, tempfile.TemporaryFile() as stderr:
             code, _, _ = await self._run(
                 ["sh", "-c", script, "sh", str(size), target, *script_args],
                 stdin=(data, size),
+                stdout_sink=stdout,
                 stderr_sink=stderr,
             )
             if code != 0:
@@ -1470,21 +1470,15 @@ class KubernetesEnvironment(BaseEnvironment):
     @override
     async def upload_file(self, source_path: Path | str, target_path: str) -> None:
         source = Path(source_path)
-        with source.open("rb") as data:
+        with contextlib.ExitStack() as stack:
+            data: BinaryIO = stack.enter_context(source.open("rb"))
             info = os.fstat(data.fileno())
             mode = f"{stat.S_IMODE(info.st_mode):o}"
             size = info.st_size
             if not (stat.S_ISREG(info.st_mode) and size):
-                if await _run_file_work(partial(data.peek, 1)):
-                    with tempfile.TemporaryFile() as staged:
-                        size = await _run_file_work(
-                            partial(_stage_upload, data, staged)
-                        )
-                        await self._upload(
-                            UPLOAD_FILE_SCRIPT, source, target_path, staged, size, mode
-                        )
-                    return
-                size = 0
+                staged = stack.enter_context(tempfile.TemporaryFile())
+                size = await _run_file_work(partial(_stage_upload, data, staged))
+                data = staged
             await self._upload(
                 UPLOAD_FILE_SCRIPT, source, target_path, data, size, mode
             )
@@ -1500,46 +1494,47 @@ class KubernetesEnvironment(BaseEnvironment):
             data.seek(0)
             await self._upload(UPLOAD_DIR_SCRIPT, source, target_dir, data, size)
 
-    @override
-    async def download_file(self, source_path: str, target_path: Path | str) -> None:
+    async def _download(
+        self,
+        script: str,
+        source: str,
+        missing_message: str,
+        finish: Callable[[BinaryIO], None],
+    ) -> None:
         with tempfile.TemporaryFile() as data:
             with tempfile.TemporaryFile() as stderr:
                 code, _, _ = await self._run(
-                    ["sh", "-c", DOWNLOAD_FILE_SCRIPT, "sh", source_path],
+                    ["sh", "-c", script, "sh", source],
                     stdout_sink=data,
                     stderr_sink=stderr,
                 )
                 if code == MISSING_PATH_EXIT:
                     raise FileNotFoundError(
-                        f"{self.pod_name}:{source_path} does not exist"
+                        f"{self.pod_name}:{source} {missing_message}"
                     )
-                if code == DIRECTORY_PATH_EXIT:
-                    raise IsADirectoryError(
-                        f"{self.pod_name}:{source_path} is a directory"
-                    )
+                if code == DIRECTORY_PATH_EXIT and script == DOWNLOAD_FILE_SCRIPT:
+                    raise IsADirectoryError(f"{self.pod_name}:{source} is a directory")
                 if code != 0:
                     raise RuntimeError(
-                        f"Download of {self.pod_name}:{source_path} failed "
+                        f"Download of {self.pod_name}:{source} failed "
                         + f"(exit {code}): {_transfer_error(stderr)}"
                     )
-            await _run_file_work(partial(_write_download, data, Path(target_path)))
+            await _run_file_work(partial(finish, data))
+
+    @override
+    async def download_file(self, source_path: str, target_path: Path | str) -> None:
+        await self._download(
+            DOWNLOAD_FILE_SCRIPT,
+            source_path,
+            "does not exist",
+            partial(_write_download, target=Path(target_path)),
+        )
 
     @override
     async def download_dir(self, source_dir: str, target_dir: Path | str) -> None:
-        with tempfile.TemporaryFile() as data:
-            with tempfile.TemporaryFile() as stderr:
-                code, _, _ = await self._run(
-                    ["sh", "-c", DOWNLOAD_DIR_SCRIPT, "sh", source_dir],
-                    stdout_sink=data,
-                    stderr_sink=stderr,
-                )
-                if code == MISSING_PATH_EXIT:
-                    raise FileNotFoundError(
-                        f"{self.pod_name}:{source_dir} is not a directory"
-                    )
-                if code != 0:
-                    raise RuntimeError(
-                        f"Download of {self.pod_name}:{source_dir} failed "
-                        + f"(exit {code}): {_transfer_error(stderr)}"
-                    )
-            await _run_file_work(partial(_extract_download, data, Path(target_dir)))
+        await self._download(
+            DOWNLOAD_DIR_SCRIPT,
+            source_dir,
+            "is not a directory",
+            partial(_extract_download, target=Path(target_dir)),
+        )

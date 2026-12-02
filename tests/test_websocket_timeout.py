@@ -1,4 +1,4 @@
-"""Exercise the generated exec request against a genuinely stalled TCP peer."""
+"""Exercise exec WebSocket deadlines against a real TCP peer."""
 
 from __future__ import annotations
 
@@ -8,6 +8,7 @@ import io
 import logging
 import select
 import socket
+import threading
 import time
 from collections.abc import Generator
 from concurrent.futures import ThreadPoolExecutor
@@ -20,9 +21,10 @@ from kubernetes import client as k8s_client
 from kubernetes import config as k8s_config
 from websocket import WebSocketProxyException, WebSocketTimeoutException, enableTrace
 
+from harbor_kubernetes._kube_exec import bounded_websocket_call
 from harbor_kubernetes.environment import KubernetesApis, KubernetesEnvironment
 from harbor_kubernetes.testing import FakeCluster, fake_environment
-from harbor_kubernetes.transport import collect_output
+from harbor_kubernetes.transport import collect_output, return_code
 
 _DUMMY_AUTH = "websocket trace fixture"
 
@@ -151,3 +153,79 @@ def test_websocket_timeout_closes_the_stalled_socket(
                 )
                 assert b"container=main" in line
                 assert authorization == _DUMMY_AUTH.encode("ascii")
+
+
+@pytest.mark.parametrize("dribble", [False, True], ids=["close", "partial-frame"])
+def test_complete_websocket_frames_renew_the_read_timeout(
+    monkeypatch: pytest.MonkeyPatch, dribble: bool
+) -> None:
+    ready = threading.Event()
+    idle_timeout = 0.5
+    monkeypatch.setenv("no_proxy", "127.0.0.1")
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1")
+
+    def send_frames(listener: socket.socket) -> None:
+        peer, _ = listener.accept()
+        with peer:
+            peer.settimeout(5)
+            with peer.makefile("rb") as wire:
+                key = b""
+                for line in iter(wire.readline, b"\r\n"):
+                    assert line
+                    name, _, value = line.partition(b":")
+                    if name.lower() == b"sec-websocket-key":
+                        key = value.strip()
+            assert key
+            accept = base64.b64encode(
+                hashlib.sha1(key + b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11").digest()
+            )
+            peer.sendall(
+                b"HTTP/1.1 101 Switching Protocols\r\n"
+                + b"Upgrade: websocket\r\nConnection: Upgrade\r\n"
+                + b"Sec-WebSocket-Protocol: v4.channel.k8s.io\r\n"
+                + b"Sec-WebSocket-Accept: "
+                + accept
+                + b"\r\n\r\n"
+            )
+            assert ready.wait(5)
+            for _ in range(5):
+                time.sleep(0.15)
+                peer.sendall(b"\x82\x04\x01out")
+            if dribble:
+                # Send parts of one frame faster than the interval, withhold the rest.
+                peer.sendall(b"\x82\x7e\x00\x80\x01")
+                for _ in range(30):
+                    readable, _, _ = select.select([peer], [], [], 0.05)
+                    if readable:
+                        assert peer.recv(1) == b""
+                        return
+                    peer.sendall(b"x")
+                pytest.fail("the client did not time out during a partial frame")
+            else:
+                status = b'\x03{"status":"Success"}'
+                peer.sendall(bytes((0x82, len(status))) + status + b"\x88\x00")
+                assert peer.recv(1), "the client did not reply to the close frame"
+
+    with (
+        socket.create_server(("127.0.0.1", 0)) as listener,
+        ThreadPoolExecutor(max_workers=1) as executor,
+    ):
+        listener.settimeout(5)
+        peer = executor.submit(send_frames, listener)
+        url = f"http://127.0.0.1:{listener.getsockname()[1]}"
+        stream = bounded_websocket_call(
+            k8s_client.Configuration(), idle_timeout, "GET", url
+        )
+        output = io.BytesIO()
+        try:
+            ready.set()
+            if dribble:
+                with pytest.raises(WebSocketTimeoutException):
+                    collect_output(stream, stdout_sink=output)
+            else:
+                assert collect_output(stream, stdout_sink=output) == (b"", b"")
+                assert return_code(stream) == 0
+        finally:
+            stream.close()
+        assert output.getvalue() == b"out" * 5
+        peer.result(timeout=2)

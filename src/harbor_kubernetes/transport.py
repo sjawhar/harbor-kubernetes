@@ -112,19 +112,15 @@ class _OutputSink(Protocol):
     def write(self, data: bytes, /) -> object: ...
 
 
-def _drain(
-    exec_stream: ExecStream, stdout: _OutputSink | None, stderr: _OutputSink
-) -> None:
+def _drain(exec_stream: ExecStream, stdout: _OutputSink, stderr: _OutputSink) -> None:
     if exec_stream.peek_stdout():
-        frame = exec_stream.read_stdout(timeout=0)
-        if stdout is not None:
-            stdout.write(as_bytes(frame))
+        stdout.write(as_bytes(exec_stream.read_stdout(timeout=0)))
     if exec_stream.peek_stderr():
         stderr.write(as_bytes(exec_stream.read_stderr(timeout=0)))
 
 
 def _drain_output(
-    exec_stream: ExecStream, stdout: _OutputSink | None, stderr: _OutputSink
+    exec_stream: ExecStream, stdout: _OutputSink, stderr: _OutputSink
 ) -> None:
     """Drain each channel as frames arrive and keep the websocket alive."""
     last_ping = time.monotonic()
@@ -143,11 +139,10 @@ def collect_output(
     *,
     stdout_sink: _OutputSink | None = None,
     stderr_sink: _OutputSink | None = None,
-    discard_stdout: bool = False,
 ) -> tuple[bytes, bytes]:
-    """Capture output only for channels without a sink and not discarded."""
+    """Capture output only for channels without a sink."""
     stdout = stderr = None
-    if stdout_sink is None and not discard_stdout:
+    if stdout_sink is None:
         stdout = stdout_sink = io.BytesIO()
     if stderr_sink is None:
         stderr = stderr_sink = io.BytesIO()

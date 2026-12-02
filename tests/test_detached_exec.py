@@ -359,6 +359,25 @@ async def test_detached_exec_rewinds_partial_chunk_before_read_retry(
     _assert_read_and_cleanup(pod)
 
 
+async def test_detached_exec_read_can_outlast_the_outage_budget(
+    detached: tuple[KubernetesEnvironment, _LocalPod], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    environment, pod = detached
+    environment.DETACHED_OUTAGE_TIMEOUT_SEC = 0.5
+    read_stderr = _ShellStream.read_stderr
+
+    def delayed_stderr(stream: _ShellStream, timeout: float | None = None) -> bytes:
+        if stream.argv[3] == _READ:
+            time.sleep(0.7)
+        return read_stderr(stream, timeout)
+
+    monkeypatch.setattr(_ShellStream, "read_stderr", delayed_stderr)
+    result = await environment.exec("printf out; printf err >&2")
+    assert (result.stdout, result.stderr, result.return_code) == ("out", "err", 0)
+    assert pod.stages.count(_READ) == 1
+    _assert_read_and_cleanup(pod)
+
+
 async def test_detached_exec_reports_failed_pre_start_get_without_sending_start(
     detached: tuple[KubernetesEnvironment, _LocalPod], tmp_path: Path
 ) -> None:

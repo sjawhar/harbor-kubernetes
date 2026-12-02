@@ -556,8 +556,13 @@ class DetachedExec:
         stderr_sink: BinaryIO | None = None,
     ) -> _Response:
         budget = self._timing.outage_sec if outage_sec is None else outage_sec
-        outage_end = asyncio.get_running_loop().time() + budget
-        attempt_end = outage_end if deadline is None else min(deadline, outage_end)
+        loop = asyncio.get_running_loop()
+        # Output streams have their own frame timeout. An outage limits when
+        # we can retry a failed read, not how long a responsive one can run.
+        outage_end = None if stage == "read" else loop.time() + budget
+        attempt_end = deadline
+        if outage_end is not None and (deadline is None or outage_end < deadline):
+            attempt_end = outage_end
         pause = self._timing.backoff_sec
         sinks = [
             (sink, sink.tell())
@@ -584,7 +589,11 @@ class DetachedExec:
                         for sink, offset in sinks:
                             sink.seek(offset)
                             sink.truncate()
-                    await asyncio.sleep(pause)
+                    if outage_end is None:
+                        outage_end = loop.time() + budget
+                    await asyncio.sleep(min(pause, max(0, outage_end - loop.time())))
+                    if loop.time() >= outage_end:
+                        raise TimeoutError
                     pause = min(2 * pause, self._timing.max_backoff_sec)
         except TimeoutError as error:
             raise RuntimeError(f"Lost detached exec {stage} during an outage") from (

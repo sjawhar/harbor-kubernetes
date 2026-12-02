@@ -42,13 +42,14 @@ class _UpgradeSocket:
 
 
 class _DeadlineSocket(WebSocket):
-    """Keep a deadline even when a frame arrives in several socket reads."""
+    """Bound the wait for each complete WebSocket frame."""
 
     def __init__(self, ssl_options: dict[str, object], timeout: float) -> None:
         self._upgrade_timeout: float | None = timeout
         self._socket: socket.socket | _UpgradeSocket | None = None
         super().__init__(sslopt=ssl_options)  # pyright: ignore[reportUnknownMemberType]
-        self.read_deadline: float = 0
+        self._frame_timeout: float = timeout
+        self._read_deadline: float = 0
 
     @property
     @override
@@ -66,16 +67,24 @@ class _DeadlineSocket(WebSocket):
             else value
         )
 
-    def finish_upgrade(self, timeout: float) -> None:
+    def finish_upgrade(self) -> None:
         self._upgrade_timeout = None
         if isinstance(self._socket, _UpgradeSocket):
             self._socket = self._socket.raw
-        self.settimeout(timeout)
-        self.read_deadline = time.monotonic() + timeout
+        self.settimeout(self._frame_timeout)
+        self._read_deadline = time.monotonic() + self._frame_timeout
+
+    @override
+    def recv_frame(self) -> ABNF:
+        frame = super().recv_frame()
+        # A partial frame can take many socket reads. Only a complete frame
+        # renews the interval.
+        self._read_deadline = time.monotonic() + self._frame_timeout
+        return frame
 
     @override
     def _recv(self, bufsize: int) -> bytes:
-        remaining = self.read_deadline - time.monotonic()
+        remaining = self._read_deadline - time.monotonic()
         if remaining <= 0:
             raise WebSocketTimeoutException("Kubernetes exec response timed out")
         self.settimeout(remaining)
@@ -131,7 +140,7 @@ def _connect_socket(
         raise k8s_client.ApiException(
             status=error.status_code, reason=str(error)
         ) from error
-    websocket.finish_upgrade(timeout)
+    websocket.finish_upgrade()
     return websocket
 
 
