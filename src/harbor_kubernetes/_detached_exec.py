@@ -77,11 +77,16 @@ ancestor() {
     [ "${owner_mode%% *}" = "$trusted_uid" ] && [ "$((0$mode & 022))" -eq 0 ] || unsafe "$1"
 }
 
+valid_private_dir() {
+    [ ! -L "$1" ] && [ -d "$1" ] &&
+        [ "$(stat -c '%u %a' -- "$1" 2>/dev/null)" = "$trusted_uid 700" ]
+}
+
 private_dir() {
-    if [ ! -L "$1" ] && [ -d "$1" ] &&
-        [ "$(stat -c '%u %a' -- "$1" 2>/dev/null)" = "$trusted_uid 700" ]; then
-        return 0
-    fi
+    valid_private_dir "$1" && return 0
+    present "$1" || return "$state_missing"
+    # The lease can rename a valid permit into place after the first check.
+    valid_private_dir "$1" && return 0
     present "$1" && unsafe "$1"
     return "$state_missing"
 }

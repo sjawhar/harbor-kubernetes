@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import BinaryIO, cast, final, override
 
 import pytest
+from harbor.environments.base import ExecResult
 from kubernetes import client as k8s_client
 from websocket import WebSocketConnectionClosedException, WebSocketTimeoutException
 
@@ -30,7 +31,7 @@ from harbor_kubernetes.environment import (
     KubernetesPodGoneError,
 )
 from harbor_kubernetes.testing import FakeCluster, FakeExecStream, fake_environment
-from harbor_kubernetes.transport import TIMEOUT_EXIT_CODE, TIMEOUT_KILL_AFTER_SEC
+from harbor_kubernetes.transport import TIMEOUT_EXIT_CODE
 
 _PREPARE = "harbor-detach-prepare"
 _START = "harbor-detach-start"
@@ -41,6 +42,8 @@ _CLEANUP = "harbor-detach-cleanup"
 _ATTACHED = "attached"
 _LONG_SEC = 121
 _ATTEMPT_SEC = 1.0
+_CHILD_READY_SEC = 5
+_SHELL_WATCHDOG_SEC = 15
 
 
 @final
@@ -233,8 +236,8 @@ def detached(tmp_path: Path) -> tuple[KubernetesEnvironment, _LocalPod]:
     environment = fake_environment(KubernetesEnvironment, tmp_path, pod)
     environment.DETACHED_ATTEMPT_TIMEOUT_SEC = _ATTEMPT_SEC
     environment.DETACHED_POLL_INTERVAL_SEC = 0.02
-    environment.DETACHED_START_TIMEOUT_SEC = 1.5
-    environment.DETACHED_KILL_GRACE_SEC = 0.2
+    environment.DETACHED_START_TIMEOUT_SEC = 8
+    environment.DETACHED_KILL_GRACE_SEC = 0.75
     environment.DETACHED_RETRY_BACKOFF_SEC = 0.01
     environment.DETACHED_RETRY_MAX_BACKOFF_SEC = 0.05
     pod.create_namespaced_pod(environment.namespace, environment.pod_manifest())
@@ -449,18 +452,27 @@ async def test_detached_exec_missing_start_mark_reports_supervisor_stderr(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     environment, pod = detached
-    environment.DETACHED_START_TIMEOUT_SEC = 0.3
+    environment.DETACHED_START_TIMEOUT_SEC = 4
+    diagnostic_written = tmp_path / "supervisor-stderr-written"
     setsid = shutil.which("setsid")
     assert setsid is not None
     _test_executable(
         tmp_path / "setsid",
         '#!/bin/sh\nif [ "$4" = harbor-detach-supervisor ]; then\n'
-        + "echo 'supervisor cannot create session' >&2\nexit 19\nfi\n"
+        + "echo 'supervisor cannot create session' >&2 && "
+        + f": > {shlex.quote(str(diagnostic_written))}\nexit 19\nfi\n"
         + f'exec {shlex.quote(setsid)} "$@"\n',
     )
     monkeypatch.setenv("PATH", f"{tmp_path}{os.pathsep}{os.environ['PATH']}")
-    with pytest.raises(RuntimeError, match="supervisor cannot create session"):
-        await asyncio.wait_for(environment.exec("exit 0", timeout_sec=None), 3)
+    pod.on_first_status = lambda: _wait_for_file(diagnostic_written)
+    with pytest.raises(
+        RuntimeError,
+        match=(
+            r"^Detached exec did not publish its start mark; "
+            r"supervisor\.stderr: supervisor cannot create session$"
+        ),
+    ):
+        await asyncio.wait_for(environment.exec("exit 0", timeout_sec=None), 8)
     assert pod.stages.count(_START) == 1 and _STATUS in pod.stages
 
 
@@ -812,7 +824,7 @@ signal.signal(signal.SIGTERM, lambda *_: term.touch())
 pending = ready.with_suffix('.tmp')
 pending.write_text(str(os.getpid()), encoding='ascii')
 pending.rename(ready)
-time.sleep(12)
+time.sleep(30)  # Stay alive past the test watchdog unless killed.
 """
 
 
@@ -899,7 +911,7 @@ async def test_detached_exec_reports_missing_state_and_signals_the_confirmed_gro
     leader_term = tmp_path / "leader-saw-term"
     term_handler = shlex.join(["touch", str(leader_term)]) + "; exit 0"
     command = f"trap {shlex.quote(term_handler)} TERM; {command}"
-    pod.on_first_status = lambda: _wait_for_file(ready)
+    pod.on_first_status = partial(_wait_for_file, ready, seconds=_CHILD_READY_SEC)
 
     def remove_state() -> None:
         assert pod.state is not None
@@ -912,7 +924,9 @@ async def test_detached_exec_reports_missing_state_and_signals_the_confirmed_gro
 
     pod.on_running = remove_state
     with pytest.raises(RuntimeError, match="state directory disappeared"):
-        await asyncio.wait_for(environment.exec(command, user="root"), 5)
+        await asyncio.wait_for(
+            environment.exec(command, user="root"), _SHELL_WATCHDOG_SEC
+        )
     assert leader_term.exists(), "the group leader did not run its TERM handler"
     _assert_child_terminated(ready, term, pod)
     assert pod.stages[-1] == _CLEANUP
@@ -933,7 +947,7 @@ async def test_detached_exec_does_not_signal_after_losing_state_without_valid_pr
         shutil.rmtree(pod.state.parent)
 
     def before_status() -> None:
-        _wait_for_file(ready)
+        _wait_for_file(ready, seconds=_CHILD_READY_SEC)
         if not confirmed:
             remove_root()
             return
@@ -945,7 +959,9 @@ async def test_detached_exec_does_not_signal_after_losing_state_without_valid_pr
 
     pod.on_first_status = before_status
     with pytest.raises(RuntimeError, match="state directory disappeared"):
-        await asyncio.wait_for(environment.exec(command, user="root"), 5)
+        await asyncio.wait_for(
+            environment.exec(command, user="root"), _SHELL_WATCHDOG_SEC
+        )
 
     assert not term.exists()
     assert _running(int(ready.read_text(encoding="ascii")))
@@ -956,12 +972,31 @@ async def test_detached_exec_does_not_signal_after_losing_state_without_valid_pr
 async def test_detached_exec_client_deadline_kills_group_and_cleans_up(
     detached: tuple[KubernetesEnvironment, _LocalPod],
     stubborn_child: tuple[str, Path, Path],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     environment, pod = detached
     command, ready, term = stubborn_child
-    # Keep the remote `timeout -k` at 121 s. Only the client's deadline becomes 2 s.
-    environment.EXEC_CLIENT_SLACK_SEC = 2 - _LONG_SEC - TIMEOUT_KILL_AFTER_SEC
-    result = await asyncio.wait_for(environment.exec(command, timeout_sec=_LONG_SEC), 8)
+    pod.on_first_status = partial(_wait_for_file, ready, seconds=_CHILD_READY_SEC)
+    loop = asyncio.get_running_loop()
+    run_detached = environment._exec_detached  # pyright: ignore[reportPrivateUsage]
+
+    async def run_with_controlled_deadline(
+        script: str, *, needs_su: bool, deadline: asyncio.Timeout
+    ) -> ExecResult:
+        def expire_deadline() -> None:
+            loop.call_soon_threadsafe(deadline.reschedule, loop.time())
+
+        def after_first_running_status() -> None:
+            # The next poll cannot start until the runner records the first reply.
+            pod.on_running = expire_deadline
+
+        pod.on_running = after_first_running_status
+        return await run_detached(script, needs_su=needs_su, deadline=deadline)
+
+    monkeypatch.setattr(environment, "_exec_detached", run_with_controlled_deadline)
+    result = await asyncio.wait_for(
+        environment.exec(command, timeout_sec=_LONG_SEC), _SHELL_WATCHDOG_SEC
+    )
     assert (result.stdout, result.stderr, result.return_code) == (
         None,
         f"Command timed out after {_LONG_SEC} seconds",

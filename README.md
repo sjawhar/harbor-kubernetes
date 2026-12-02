@@ -45,9 +45,10 @@ container. The image must provide `/run`. The directory must be writable by root
 but not by task users. The runner accepts only a root-owned state directory with
 mode `0700`. Clearing `/tmp` does not affect this state.
 
-The runner prepares a single-use launch permit. Cancellation can revoke it
-before start. An unused permit expires. If the supervisor fails to save the
-result or the command directory disappears, the runner reports an error.
+The runner waits for the lease to publish a single-use launch permit and checks
+that it is a root-owned directory with mode `0700`. Cancellation can revoke the
+permit before start, and an unused permit expires. If the supervisor fails to
+save the result or the command directory disappears, the runner reports an error.
 If a status or output read finds no state, the runner checks whether the pod or
 main container was replaced before it reports missing state.
 
