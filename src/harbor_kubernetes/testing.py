@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+import shlex
 import subprocess
 from collections.abc import Callable
 from pathlib import Path
@@ -158,6 +160,7 @@ class FakeCluster:
         self.cilium_enabled: bool = True
         self.cilium_create_error: k8s_client.ApiException | None = cilium_create_error
         self.service_dns_ip: str | None = "10.96.0.10"
+        self.detached_runtime_dir: Path | None = None
 
     def create_namespaced_pod(
         self, namespace: str, body: k8s_client.V1Pod
@@ -173,8 +176,14 @@ class FakeCluster:
         self.pods[metadata.name] = body
         return body
 
-    def read_namespaced_pod(self, name: str, namespace: str) -> k8s_client.V1Pod:
-        del namespace
+    def read_namespaced_pod(
+        self,
+        name: str,
+        namespace: str,
+        *,
+        _request_timeout: int | tuple[float, float] | None = None,
+    ) -> k8s_client.V1Pod:
+        del namespace, _request_timeout
         pod = self.pods.get(name)
         if pod is None:
             raise _not_found()
@@ -359,6 +368,35 @@ class FakeCluster:
         closed = self._denies_egress() and self.probes > self.egress_closes_after
         return 0, (b"CLOSED\n" if closed else b"OPEN\n"), b""
 
+    def _local_exec_command(
+        self, command: list[str], *, runtime_dir: Path | None = None
+    ) -> list[str]:
+        if len(command) < 5 or not command[3].startswith("harbor-detach-"):
+            return command
+        runtime_dir = runtime_dir or self.detached_runtime_dir
+        if runtime_dir is None:
+            raise RuntimeError(
+                "Local detached exec requires a fake pod runtime directory"
+            )
+        remote = Path(command[4])
+        assert remote.parent == Path("/run/harbor-kubernetes")
+        script = (
+            command[2]
+            .replace(
+                "\nsystem_root=/\n",
+                f"\nsystem_root={shlex.quote(str(runtime_dir.parent))}\n",
+                1,
+            )
+            .replace(
+                "\nruntime_root=/run\n",
+                f"\nruntime_root={shlex.quote(str(runtime_dir))}\n",
+                1,
+            )
+            .replace("\ntrusted_uid=0\n", f"\ntrusted_uid={os.geteuid()}\n", 1)
+        )
+        local = runtime_dir / remote.parent.name / remote.name
+        return [*command[:2], script, command[3], str(local), *command[5:]]
+
     def open_exec(
         self, pod: str, namespace: str, command: list[str], stdin: bool
     ) -> FakeExecStream:
@@ -379,7 +417,7 @@ class FakeCluster:
             raise _not_found()
         probe = len(command) == 3 and "/dev/tcp/" in command[-1]
         return FakeExecStream(
-            command,
+            self._local_exec_command(command),
             self._answer_probe if probe else None,
             attempt_timeout_sec=attempt_timeout_sec,
         )
@@ -411,6 +449,9 @@ def fake_environment(
     """Build *environment_class* against *cluster* with fast polling for tests."""
     environment_dir = tmp_path / "task" / "environment"
     environment_dir.mkdir(parents=True, exist_ok=True)
+    cluster.detached_runtime_dir = tmp_path / "pod-root" / "run"
+    cluster.detached_runtime_dir.parent.mkdir(mode=0o700, exist_ok=True)
+    cluster.detached_runtime_dir.mkdir(mode=0o700, exist_ok=True)
     environment = environment_class(
         environment_dir=environment_dir,
         environment_name="task-7",

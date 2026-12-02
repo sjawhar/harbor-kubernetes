@@ -25,22 +25,29 @@ server does not hold the event loop. When a command is cancelled while its exec 
 opening, the stream that opens later is closed the same way, even after the event loop
 has ended.
 
-Commands with no timeout or a timeout over 120 seconds run detached in the main
-container. A lost exec connection does not stop the command: the runner reconnects
-to check its status and read its output. The task image needs Bash, GNU coreutils,
-and `setsid` and `flock` from util-linux. For non-root commands, both modes use
-util-linux `su` to run `/bin/bash` with the image's PAM environment and limits.
-Detached commands use `su --session-command` to stay in the command's process group.
-Numeric user IDs require `getent` to look up the account name.
+Commands with no timeout (including `timeout_sec=0`) or a timeout over 120 seconds
+run detached in the main container. A lost exec connection does not stop the
+command. The runner reconnects to check its status and read its output. A
+positive timeout of 120 seconds or less uses one attached exec.
 
-The runner prepares a single-use launch permit in the main container. Start requires
-that permit, and cancellation can revoke it before the command starts. The container
-opens the command's files in a root-only directory under `/tmp` before changing
-users. If the supervisor exits without saving the result, the runner reports an
-error instead of polling indefinitely.
+Detached exec needs Bash, GNU coreutils (`dd iflag=count_bytes`, `mv -T`, and
+`stat -c`), and util-linux `setsid --wait` and `flock -E/-w`. For non-root
+commands, both modes use util-linux `su` and `/bin/bash` with the image's PAM
+environment and limits. Detached non-root commands need `su --session-command`
+to stay in the command's process group. Numeric IDs need `getent` to look up
+the account name.
+
+Detached commands store their state under `/run/harbor-kubernetes` in the main
+container. `/run` must be writable by root but not by task users. The runner
+accepts only a root-owned state directory with mode `0700`. Clearing `/tmp`
+does not affect this state.
+
+The runner prepares a single-use launch permit. Cancellation can revoke it
+before start. An unused permit expires. If the supervisor fails to save the
+result or the command directory disappears, the runner reports an error.
 On cancellation or a client timeout, the runner sends SIGTERM and then SIGKILL
-to the command's process group and removes the directory if the same container
-is still reachable. A timeout of 120 seconds or less uses one attached exec.
+to the original process group when it can confirm the signal is safe. It removes
+the command state if the same container is still reachable.
 
 The package has no dependency on a particular Harbor host. It works with a normal
 `harbor run` from a machine that has Kubernetes credentials, as well as from a service
@@ -144,6 +151,7 @@ the task user, and mounts image volumes read-only.
 When injecting `KubernetesApis`, supply a four-argument `open_exec` for attached
 commands and transfers. Detached commands also require `open_exec_bounded`, which
 must enforce its `attempt_timeout_sec` for connections and reads.
+The injected pod reader must accept `_request_timeout` for bounded identity checks.
 
 ## Real-cluster end-to-end tests
 

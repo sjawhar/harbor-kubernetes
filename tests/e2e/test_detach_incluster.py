@@ -30,7 +30,6 @@ from harbor.models.trial.paths import TrialPaths
 from kubernetes import client as k8s_client
 from urllib3.exceptions import HTTPError
 
-from harbor_kubernetes import environment as env_module
 from harbor_kubernetes.environment import KubernetesApis, KubernetesEnvironment
 from harbor_kubernetes.network_policy import SESSION_ID_ANNOTATION
 from harbor_kubernetes.transport import (
@@ -338,7 +337,7 @@ async def test_detached_incluster_recovers_poll_and_kills_a_nonroot_group_at_dea
             apis.pods, apis.cilium_policies, apis.open_exec, open_exec_bounded
         ),
     )
-    monkeypatch.setattr(env_module, "DETACHED_START_TIMEOUT_SEC", 15, raising=False)
+    environment.DETACHED_START_TIMEOUT_SEC = 15
     expected_uid = int(_remote(apis, environment, "id -u nobody"))
     assert expected_uid > 0
     first = await asyncio.wait_for(
@@ -354,11 +353,8 @@ async def test_detached_incluster_recovers_poll_and_kills_a_nonroot_group_at_dea
     _remote(apis, environment, f"test ! -e {shlex.quote(directories[0])}")
 
     # Do not shorten the timeout in the pod: the client must kill the group.
-    monkeypatch.setattr(
-        env_module,
-        "DETACHED_CLIENT_SLACK_SEC",
-        _SHORT_CLIENT_SEC - _LONG_SEC - TIMEOUT_KILL_AFTER_SEC,
-        raising=False,
+    environment.EXEC_CLIENT_SLACK_SEC = (
+        _SHORT_CLIENT_SEC - _LONG_SEC - TIMEOUT_KILL_AFTER_SEC
     )
     second = await asyncio.wait_for(
         environment.exec(_command(deadline), user="nobody", timeout_sec=_LONG_SEC), 40
