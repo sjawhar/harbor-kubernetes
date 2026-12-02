@@ -1,10 +1,14 @@
 """Run from a Kubernetes Job, not an admin kubeconfig.
 
-Use ``uv run --no-sync pytest -q tests/e2e/test_detach_incluster.py --e2e-in-cluster``.
+Run ``uv sync --group dev`` before ``uv run --no-sync pytest -q
+tests/e2e/test_detach_incluster.py --e2e-in-cluster``.
 The Job must use the ``harbor-runner`` ServiceAccount by default, with permission
 for pod create/get/delete and pod exec in its namespace. Set HARBOR_E2E_NAMESPACE
 or HARBOR_E2E_SERVICE_ACCOUNT to override those defaults. HARBOR_E2E_IMAGE can
-select another image with Bash, coreutils, util-linux and a nobody user.
+select another root-capable image with Bash, coreutils, util-linux, getent
+and a nobody user.
+Set HARBOR_E2E_RUNNER_POD_NAME from the Job pod's metadata.name to copy its
+node selectors, affinity and tolerations to the test pod.
 """
 
 from __future__ import annotations
@@ -15,18 +19,20 @@ import json
 import os
 import shlex
 import time
-from collections.abc import Iterator
+from collections.abc import Generator, Iterator
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Protocol, cast
 from uuid import uuid4
 
 import pytest
 from harbor.models.task.config import EnvironmentConfig
 from harbor.models.trial.paths import TrialPaths
 from kubernetes import client as k8s_client
+from urllib3.exceptions import HTTPError
 
 from harbor_kubernetes import environment as env_module
 from harbor_kubernetes.environment import KubernetesApis, KubernetesEnvironment
+from harbor_kubernetes.network_policy import SESSION_ID_ANNOTATION
 from harbor_kubernetes.transport import (
     TIMEOUT_EXIT_CODE,
     TIMEOUT_KILL_AFTER_SEC,
@@ -40,18 +46,29 @@ pytestmark = pytest.mark.e2e_in_cluster
 _PROJECTED_ACCOUNT = Path("/var/run/secrets/kubernetes.io/serviceaccount")
 _LONG_SEC = 121
 _SHORT_CLIENT_SEC = 10
+_REQUEST_TIMEOUT = (5.0, 5.0)
 
 
-class _BoundOpener(Protocol):
-    def __call__(
-        self,
-        pod: str,
-        namespace: str,
-        command: list[str],
-        stdin: bool,
-        *,
-        attempt_timeout_sec: float,
-    ) -> ExecStream: ...
+@contextmanager
+def _pod_request(operation: str) -> Generator[None]:
+    try:
+        yield
+    except k8s_client.ApiException as error:
+        raise RuntimeError(
+            f"{operation}: Kubernetes API status {error.status}"
+        ) from None
+    except (HTTPError, OSError) as error:
+        # A transport exception may show request headers in its repr or traceback.
+        raise RuntimeError(
+            f"{operation}: Kubernetes transport {type(error).__name__}"
+        ) from None
+
+
+def _owned_uid(pod: k8s_client.V1Pod, owner: str) -> str | None:
+    metadata = pod.metadata
+    if metadata and (metadata.annotations or {}).get(SESSION_ID_ANNOTATION) == owner:
+        return metadata.uid
+    return None
 
 
 class _InClusterEnvironment(KubernetesEnvironment):
@@ -96,11 +113,12 @@ def harbor_runner_pod(
     namespace = os.environ.get("HARBOR_E2E_NAMESPACE", runner_namespace)
     image = os.environ.get("HARBOR_E2E_IMAGE", "ubuntu:24.04")
     environment_dir = tmp_path / "environment"
+    owner = f"harbor-detach-e2e-{uuid4().hex}"
     environment_dir.mkdir()
     environment = _InClusterEnvironment(
         environment_dir=environment_dir,
         environment_name="detached-e2e",
-        session_id=f"harbor-detach-e2e-{uuid4().hex}",
+        session_id=owner,
         trial_paths=TrialPaths(trial_dir=tmp_path / "trial"),
         task_env_config=EnvironmentConfig(docker_image=image, cpus=1, memory_mb=256),
         namespace=namespace,
@@ -109,12 +127,38 @@ def harbor_runner_pod(
     assert isinstance(apis.pods, k8s_client.CoreV1Api)
     core = apis.pods
     monkeypatch.setattr(environment, "_connected_apis", apis)
+    manifest = environment.pod_manifest()
+    if runner_name := os.environ.get("HARBOR_E2E_RUNNER_POD_NAME"):
+        with _pod_request(f"Read runner pod {runner_namespace}/{runner_name}"):
+            runner = core.read_namespaced_pod(
+                runner_name, runner_namespace, _request_timeout=_REQUEST_TIMEOUT
+            )
+        assert runner.spec is not None and manifest.spec is not None
+        manifest.spec.node_selector = runner.spec.node_selector
+        manifest.spec.affinity = runner.spec.affinity
+        manifest.spec.tolerations = runner.spec.tolerations
     # Create just this pod: no namespace, RBAC, policy, or other shared resource.
-    core.create_namespaced_pod(namespace, environment.pod_manifest())
+    name = environment.pod_name
+    location = f"pod {namespace}/{name}"
+    uid = None
     try:
+        with _pod_request(f"Create {location}"):
+            created = core.create_namespaced_pod(
+                namespace, manifest, _request_timeout=_REQUEST_TIMEOUT
+            )
+        uid = _owned_uid(created, owner)
+        assert uid is not None, f"create did not return the identity of {location}"
         deadline = time.monotonic() + 120
         while True:
-            pod = core.read_namespaced_pod(environment.pod_name, namespace)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                pytest.fail(f"{location} did not become ready with {image}")
+            bound = min(_REQUEST_TIMEOUT[0], remaining / 2)
+            with _pod_request(f"Read {location}"):
+                pod = core.read_namespaced_pod(
+                    name, namespace, _request_timeout=(bound, bound)
+                )
+            assert _owned_uid(pod, owner) == uid, f"{location} was replaced"
             status = pod.status
             if (
                 status
@@ -125,24 +169,46 @@ def harbor_runner_pod(
                 )
             ):
                 break
-            if time.monotonic() >= deadline or (
-                status and status.phase in {"Failed", "Succeeded"}
-            ):
-                pytest.fail(
-                    f"isolated detached-exec test pod did not become ready with {image}"
-                )
+            if status and status.phase in {"Failed", "Succeeded"}:
+                pytest.fail(f"{location} entered {status.phase} with {image}")
             time.sleep(1)
         yield environment, apis
     finally:
-        try:
-            core.delete_namespaced_pod(
-                environment.pod_name,
-                namespace,
-                body=k8s_client.V1DeleteOptions(grace_period_seconds=0),
-            )
-        except k8s_client.ApiException as error:
-            if error.status != 404:
-                raise
+        # The API can commit the create before the caller receives its reply.
+        # The annotation proves ownership and the UID precondition protects a
+        # same-name replacement between this lookup and deletion.
+        if uid is None:
+            recovery_deadline = time.monotonic() + 5
+            with _pod_request(f"Look up {location} after create failure"):
+                while True:
+                    try:
+                        candidate = core.read_namespaced_pod(
+                            name, namespace, _request_timeout=_REQUEST_TIMEOUT
+                        )
+                    except k8s_client.ApiException as error:
+                        if error.status != 404:
+                            raise
+                        if time.monotonic() >= recovery_deadline:
+                            break
+                        time.sleep(0.2)
+                    else:
+                        uid = _owned_uid(candidate, owner)
+                        break
+        if uid is not None:
+            with _pod_request(f"Delete {location}"):
+                try:
+                    core.delete_namespaced_pod(
+                        name,
+                        namespace,
+                        body=k8s_client.V1DeleteOptions(
+                            grace_period_seconds=0,
+                            preconditions=k8s_client.V1Preconditions(uid=uid),
+                        ),
+                        _request_timeout=_REQUEST_TIMEOUT,
+                    )
+                except k8s_client.ApiException as error:
+                    if error.status not in (404, 409):
+                        raise
 
 
 def _real_exec(
@@ -150,11 +216,10 @@ def _real_exec(
     pod: str,
     namespace: str,
     argv: list[str],
-    attempt_timeout_sec: float | None,
+    attempt_timeout_sec: float,
 ) -> ExecStream:
-    if attempt_timeout_sec is None:
-        return apis.open_exec(pod, namespace, argv, False)
-    bound = cast(_BoundOpener, apis.open_exec)
+    bound = apis.open_exec_bounded
+    assert bound is not None
     return bound(pod, namespace, argv, False, attempt_timeout_sec=attempt_timeout_sec)
 
 
@@ -233,42 +298,45 @@ async def test_detached_incluster_recovers_poll_and_kills_a_nonroot_group_at_dea
     released = False
     directories: list[str] = []
 
-    def open_exec(
+    def open_exec_bounded(
         pod: str,
         namespace: str,
         command: list[str],
         stdin: bool,
         *,
-        attempt_timeout_sec: float | None = None,
+        attempt_timeout_sec: float,
     ) -> ExecStream:
         nonlocal interrupted, released, status_attempts
         assert not stdin
         stage = command[3] if len(command) >= 5 else ""
         if stage == "harbor-detach-start":
             directories.append(command[4])
-        if stage == "harbor-detach-status":
-            status_attempts += 1
-            if len(directories) == 1 and not released:
-                if not interrupted:
-                    _remote(
-                        apis,
-                        environment,
-                        f'while [ ! -s {complete}.child ]; do sleep 0.05; done; kill -0 "$(cat {complete}.child)"',
-                    )
-                    websocket = _real_exec(
-                        apis, pod, namespace, command, attempt_timeout_sec
-                    )
-                    websocket.close()  # Close the actual Kubernetes websocket before its status is read.
-                    interrupted = True
-                    return websocket
-                _remote(apis, environment, f"touch {complete}.release")
-                released = True
+        if stage != "harbor-detach-status":
+            return _real_exec(apis, pod, namespace, command, attempt_timeout_sec)
+        status_attempts += 1
+        if len(directories) == 1 and not released:
+            if not interrupted:
+                _remote(
+                    apis,
+                    environment,
+                    f'while [ ! -s {complete}.child ]; do sleep 0.05; done; kill -0 "$(cat {complete}.child)"',
+                )
+                websocket = _real_exec(
+                    apis, pod, namespace, command, attempt_timeout_sec
+                )
+                websocket.close()  # Cut the real connection before reading status.
+                interrupted = True
+                return websocket
+            _remote(apis, environment, f"touch {complete}.release")
+            released = True
         return _real_exec(apis, pod, namespace, command, attempt_timeout_sec)
 
     monkeypatch.setattr(
         environment,
         "_connected_apis",
-        KubernetesApis(apis.pods, apis.cilium_policies, open_exec),
+        KubernetesApis(
+            apis.pods, apis.cilium_policies, apis.open_exec, open_exec_bounded
+        ),
     )
     monkeypatch.setattr(env_module, "DETACHED_START_TIMEOUT_SEC", 15, raising=False)
     expected_uid = int(_remote(apis, environment, "id -u nobody"))

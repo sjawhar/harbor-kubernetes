@@ -11,8 +11,10 @@ failed upload fails at once rather than waiting on input that nobody reads.
 The receiver stages uploaded directory archives in a temporary file to verify their
 length before extraction.
 
-On the runner, file uploads read the source directly. Directory uploads stage a tar
-archive on disk. Downloads stage the received data on disk and write the destination
+On the runner, regular file uploads with a known size read the source directly.
+Readable sources without a usable size, such as `/proc/version`, stage their data
+on disk to count the bytes. Directory uploads stage a tar archive on disk.
+Downloads stage the received data on disk and write the destination
 only after the remote command succeeds. Set the runner's `TMPDIR` to a disk-backed
 directory with room for the temporary files of all concurrent transfers. File data
 moves in bounded chunks, but `exec()` still returns stdout and stderr in memory as
@@ -26,9 +28,12 @@ has ended.
 Commands with no timeout or a timeout over 120 seconds run detached in the main
 container. A lost exec connection does not stop the command: the runner reconnects
 to check its status and read its output. The task image needs Bash, GNU coreutils,
-and `setsid` and `flock` from util-linux. Running a detached command as a non-root
-user also needs `setpriv` from util-linux. The container opens the command's input
-and output files in a root-only directory under `/tmp` before changing users.
+and `setsid` and `flock` from util-linux. Running as a non-root user also needs
+`getent` and `setpriv`. The runner prepares a single-use launch permit in the main
+container. Start requires that permit, and cancellation can revoke it before the
+command starts. The container opens the command's files in a root-only directory
+under `/tmp` before changing users. If the supervisor exits without saving the
+result, the runner reports an error instead of polling indefinitely.
 On cancellation or a client timeout, the runner sends SIGTERM and then SIGKILL
 to the command's process group and removes the directory if the same container
 is still reachable. A timeout of 120 seconds or less uses one attached exec.
@@ -132,6 +137,10 @@ The default pod has no service-account token, disables Kubernetes service-link
 variables, runs the container as root while Harbor switches individual commands to
 the task user, and mounts image volumes read-only.
 
+When injecting `KubernetesApis`, supply a four-argument `open_exec` for attached
+commands and transfers. Detached commands also require `open_exec_bounded`, which
+must enforce its `attempt_timeout_sec` for connections and reads.
+
 ## Real-cluster end-to-end tests
 
 The real-cluster tests are opt-in and are not part of the unit-test command. They
@@ -156,12 +165,21 @@ package's convergence wait, and makes its `tests/test.sh` fail if TCP to the
 package's cluster-DNS address on port 53 remains reachable. The test output prints
 each trial's wall time.
 
-To prove detached exec from inside the cluster, run the following in a Kubernetes
-Job using the `harbor-runner` ServiceAccount. It needs permission to create, get
-and delete pods and open pod exec streams in its namespace. The test uses
-`ubuntu:24.04` by default and does not need an admin kubeconfig or Cilium.
+To test detached exec from inside the cluster, run these commands in a Kubernetes
+Job. The Job must use the `harbor-runner` ServiceAccount by default. Its account
+needs permission to create, get, and delete pods and open pod exec streams.
+The fixture uses the Job's namespace and `ubuntu:24.04` by default.
+Set `HARBOR_E2E_SERVICE_ACCOUNT`, `HARBOR_E2E_NAMESPACE`, or `HARBOR_E2E_IMAGE`
+to override those defaults. Use an image that runs as root and provides Bash,
+GNU coreutils, `setsid`, `flock`, `setpriv`, `getent`, and the `nobody` account.
+The Job must be able to reach the Kubernetes API, and the test pod must be able
+to schedule and pull its image. If placement requires the Job's settings, set
+`HARBOR_E2E_RUNNER_POD_NAME` with the Kubernetes downward API from `metadata.name`.
+The fixture copies only the runner pod's node selectors, affinity, and tolerations.
+It does not need an admin kubeconfig or Cilium.
 
 ```bash
+uv sync --group dev
 uv run --no-sync pytest -q --e2e-in-cluster tests/e2e/test_detach_incluster.py
 ```
 
@@ -174,4 +192,15 @@ uv run ruff format --check .
 uv run basedpyright
 uv run pytest -n 4 -q
 uv run --with harbor==0.23.0 pytest -n 4 -q
+```
+
+For the transfer memory acceptance check, use Linux with `VmHWM` in
+`/proc/self/status`. The check runs all four transfers in separate processes, one
+at a time. Each must stay under 64 MiB of peak resident memory growth and preserve
+the byte counts and digests. Sampled `VmRSS` is diagnostic only. Set `TMPDIR` to
+a disk with room for the fixtures and transfer staging files.
+
+```bash
+HARBOR_MEMORY_REQUIRE_VMHWM=1 uv run --no-sync pytest -q -s -k memory
+HARBOR_MEMORY_REQUIRE_VMHWM=1 HARBOR_TRANSFER_MIB=1024 uv run --no-sync pytest -q -s -k memory
 ```

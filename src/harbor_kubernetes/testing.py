@@ -411,13 +411,6 @@ def fake_environment(
     """Build *environment_class* against *cluster* with fast polling for tests."""
     environment_dir = tmp_path / "task" / "environment"
     environment_dir.mkdir(parents=True, exist_ok=True)
-    # Existing subclasses can override the four-argument attached opener. A
-    # subclass that also handles detached stages accepts their timeout keyword.
-    opener = (
-        cluster.open_exec_bounded
-        if type(cluster).open_exec is FakeCluster.open_exec
-        else cluster.open_exec
-    )
     environment = environment_class(
         environment_dir=environment_dir,
         environment_name="task-7",
@@ -440,7 +433,9 @@ def fake_environment(
         ephemeral_storage_limit=ephemeral_storage_limit,
         allow_public_network=allow_public_network,
         cluster_dns_ip=cluster_dns_ip,
-        apis=KubernetesApis(cluster, cluster, opener),
+        apis=KubernetesApis(
+            cluster, cluster, cluster.open_exec, cluster.open_exec_bounded
+        ),
     )
     environment.POLL_INTERVAL_SEC = 0.0
     environment.POLICY_PROBE_INTERVAL_SEC = 0.0

@@ -4,24 +4,37 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import io
+import logging
+import select
 import socket
 import time
+from collections.abc import Generator
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from pathlib import Path
-from typing import cast, override
+from typing import override
 
 import pytest
 from kubernetes import client as k8s_client
 from kubernetes import config as k8s_config
-from websocket import WebSocketTimeoutException
+from websocket import WebSocketProxyException, WebSocketTimeoutException, enableTrace
 
-from harbor_kubernetes.environment import (
-    BoundedExecOpener,
-    KubernetesApis,
-    KubernetesEnvironment,
-)
+from harbor_kubernetes.environment import KubernetesApis, KubernetesEnvironment
 from harbor_kubernetes.testing import FakeCluster, fake_environment
 from harbor_kubernetes.transport import collect_output
+
+_DUMMY_AUTH = "websocket trace fixture"
+
+
+@contextmanager
+def _enabled_trace() -> Generator[io.StringIO]:
+    output = io.StringIO()
+    enableTrace(True, handler=logging.StreamHandler(output))
+    try:
+        yield output
+    finally:
+        enableTrace(False)
 
 
 class _SocketEnvironment(KubernetesEnvironment):
@@ -33,20 +46,34 @@ class _SocketEnvironment(KubernetesEnvironment):
         return self._connect()
 
 
-def _stall_peer(listener: socket.socket, stall: str) -> bytes:
+def _stall_peer(listener: socket.socket, stall: str) -> tuple[bytes, bytes | None]:
     peer, _ = listener.accept()
     with peer:
         peer.settimeout(5)
         with peer.makefile("rb") as wire:
             request = wire.readline()
             key = None
+            authorization = None
             for line in iter(wire.readline, b"\r\n"):
                 assert line, "client closed before sending its upgrade request"
                 name, _, value = line.partition(b":")
                 if name.lower() == b"sec-websocket-key":
                     key = value.strip()
+                if name.lower() == b"authorization":
+                    authorization = value.strip()
+        if stall.startswith("proxy-"):
+            if stall == "proxy-rejected":
+                peer.sendall(b"HTTP/1.1 403 Forbidden\r\n\r\n")
+        elif stall == "dribble":
+            peer.sendall(b"HTTP/1.1 101 Switching Protocols\r\nX-Incomplete: ")
+            # Send bytes faster than the socket timeout, without ending a header.
+            for _ in range(100):
+                readable, _, _ = select.select([peer], [], [], 0.03)
+                if readable:
+                    break
+                peer.sendall(b"x")
+        elif stall != "upgrade":
             assert key is not None
-        if stall != "upgrade":
             accept = base64.b64encode(
                 hashlib.sha1(key + b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11").digest()
             )
@@ -64,44 +91,63 @@ def _stall_peer(listener: socket.socket, stall: str) -> bytes:
         assert peer.recv(1) == b"", (
             "the client did not close the stalled TCP connection"
         )
-    return request
+    return request, authorization
 
 
-@pytest.mark.parametrize("stall", ["upgrade", "idle", "frame"])
+@pytest.mark.parametrize(
+    "stall", ["upgrade", "dribble", "idle", "frame", "proxy-stalled", "proxy-rejected"]
+)
 def test_websocket_timeout_closes_the_stalled_socket(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stall: str
 ) -> None:
     with socket.create_server(("127.0.0.1", 0)) as listener:
         listener.settimeout(5)
         host = f"http://127.0.0.1:{listener.getsockname()[1]}"
+        proxy = stall.startswith("proxy-")
 
         def local_config(
             *, client_configuration: k8s_client.Configuration, **_kwargs: object
         ) -> None:
-            client_configuration.host = host
+            client_configuration.host = "http://trial-api.invalid" if proxy else host
+            client_configuration.api_key["authorization"] = _DUMMY_AUTH
+            if proxy:
+                client_configuration.proxy = host
 
         monkeypatch.setattr(k8s_config, "load_kube_config", local_config)
         monkeypatch.setenv("no_proxy", "127.0.0.1")
         monkeypatch.setenv("NO_PROXY", "127.0.0.1")
         environment = fake_environment(_SocketEnvironment, tmp_path, FakeCluster())
         assert isinstance(environment, _SocketEnvironment)
-        open_exec = cast(BoundedExecOpener, environment.connect().open_exec)
-        with ThreadPoolExecutor(max_workers=1) as executor:
+        open_exec = environment.connect().open_exec_bounded
+        assert open_exec is not None
+        error = (
+            WebSocketProxyException
+            if stall == "proxy-rejected"
+            else WebSocketTimeoutException
+        )
+        with ThreadPoolExecutor(max_workers=1) as executor, _enabled_trace() as trace:
             request = executor.submit(_stall_peer, listener, stall)
             began = time.monotonic()
-            with pytest.raises(WebSocketTimeoutException):
+            with pytest.raises(error):
                 # Run the opener and read directly, not under an asyncio timeout.
                 stream = open_exec(
                     "trial-pod", "example-ns", ["true"], False, attempt_timeout_sec=0.25
                 )
                 try:
-                    assert stall != "upgrade", "the peer did not answer the upgrade"
+                    assert stall in {"idle", "frame"}, (
+                        "the peer did not finish the upgrade"
+                    )
                     collect_output(stream)
                 finally:
                     stream.close()
             assert time.monotonic() - began < 2
-            line = request.result(timeout=2)
-            assert line.startswith(
-                b"GET /api/v1/namespaces/example-ns/pods/trial-pod/exec?"
-            )
-            assert b"container=main" in line
+            line, authorization = request.result(timeout=2)
+            assert _DUMMY_AUTH not in trace.getvalue()
+            if proxy:
+                assert line.startswith(b"CONNECT trial-api.invalid:80 ")
+            else:
+                assert line.startswith(
+                    b"GET /api/v1/namespaces/example-ns/pods/trial-pod/exec?"
+                )
+                assert b"container=main" in line
+                assert authorization == _DUMMY_AUTH.encode("ascii")

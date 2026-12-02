@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import io
 import os
 import random
 import stat
@@ -168,8 +169,12 @@ async def _measure(method: str, root: Path, size: int) -> tuple[int, str]:
                 (archive_path if method == "download_dir" else payload).open("rb")
             )
             download_count = os.fstat(download.fileno()).st_size
-            expected_download_digest = hashlib.file_digest(download, "sha256").digest()
-            download.seek(0)
+            expected_download_digest = digest
+            if method == "download_dir":
+                expected_download_digest = hashlib.file_digest(
+                    download, "sha256"
+                ).digest()
+                download.seek(0)
         elif method == "upload_dir":
             archive_sink = stack.enter_context(archive_path.open("w+b"))
         stream = _TransferStream(source=download, archive_sink=archive_sink)
@@ -211,7 +216,7 @@ async def _measure(method: str, root: Path, size: int) -> tuple[int, str]:
                 stop.set()
                 sampler.join()
         rss, high_water = _rss_kib()
-        growth = max(rss, observed, high_water or 0) - baseline
+        growth = (max(rss, observed) if high_water is None else high_water) - baseline
 
         assert opener.opened and stream.closed
         if method == "upload_file":
@@ -233,12 +238,11 @@ async def _measure(method: str, root: Path, size: int) -> tuple[int, str]:
                 )
                 assert (member.mode, member.size) == (_FILE_MODE, size)
                 unpacked = archive.extractfile(member)
-                assert unpacked is not None
-                received = hashlib.sha256()
+                assert isinstance(unpacked, io.BufferedReader)
                 with unpacked:
-                    while chunk := unpacked.read(_FRAME_BYTES):
-                        received.update(chunk)
-                assert received.digest() == digest
+                    # The underlying raw stream type does not affect file_digest.
+                    received = hashlib.file_digest(unpacked, "sha256")  # pyright: ignore[reportUnknownArgumentType]
+                    assert received.digest() == digest
         else:
             assert stream.count == download_count
             assert stream.digest.digest() == expected_download_digest
@@ -255,6 +259,7 @@ async def _measure(method: str, root: Path, size: int) -> tuple[int, str]:
 def test_transfer_memory() -> None:
     mib = int(os.environ.get("HARBOR_TRANSFER_MIB", "256"))
     assert mib > 0, "HARBOR_TRANSFER_MIB must be positive"
+    require_peak = os.environ.get("HARBOR_MEMORY_REQUIRE_VMHWM") == "1"
     measurements: list[str] = []
     failures = 0
     # One pytest item keeps all four transfers serial even under pytest-xdist.
@@ -281,6 +286,13 @@ def test_transfer_memory() -> None:
                 continue
             raw_growth, counter = run.stdout.strip().split(" ", 1)
             growth = int(raw_growth)
+            if counter != "VmHWM":
+                failures += require_peak
+                measurements.append(
+                    f"{method}: {growth / _KIB_PER_MIB:.2f} MiB sampled VmRSS growth "
+                    + "(diagnostic only; VmHWM is unavailable)"
+                )
+                continue
             passed = 0 <= growth < _LIMIT_KIB
             failures += not passed
             verdict = "pass" if passed else "FAIL"

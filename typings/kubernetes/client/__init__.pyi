@@ -3,6 +3,7 @@ from datetime import datetime
 
 class Configuration:
     host: str
+    api_key: dict[str, str]
     verify_ssl: bool
     ssl_ca_cert: str | None
     assert_hostname: bool | str | None
@@ -116,6 +117,9 @@ class V1PodDNSConfig:
     nameservers: list[str] | None
     def __init__(self, *, nameservers: list[str] | None = None) -> None: ...
 
+class V1Affinity: ...
+class V1Toleration: ...
+
 class V1PodSpec:
     containers: list[V1Container]
     restart_policy: str | None
@@ -125,6 +129,9 @@ class V1PodSpec:
     dns_policy: str | None
     dns_config: V1PodDNSConfig | None
     volumes: list[V1Volume] | None
+    node_selector: dict[str, str] | None
+    affinity: V1Affinity | None
+    tolerations: list[V1Toleration] | None
     def __init__(
         self,
         *,
@@ -197,14 +204,20 @@ class V1Pod:
         status: V1PodStatus | None = None,
     ) -> None: ...
 
+class V1Preconditions:
+    uid: str | None
+    def __init__(self, *, uid: str | None = None) -> None: ...
+
 class V1DeleteOptions:
     grace_period_seconds: int | None
     propagation_policy: str | None
+    preconditions: V1Preconditions | None
     def __init__(
         self,
         *,
         grace_period_seconds: int | None = None,
         propagation_policy: str | None = None,
+        preconditions: V1Preconditions | None = None,
     ) -> None: ...
 
 class V1ServiceSpec:
@@ -229,15 +242,32 @@ class V1Namespace:
         status: V1NamespaceStatus | None = None,
     ) -> None: ...
 
+type _RequestTimeout = int | tuple[float, float]
+
 class CoreV1Api:
     api_client: ApiClient
     def __init__(self, api_client: ApiClient | None = None) -> None: ...
-    def create_namespaced_pod(self, namespace: str, body: V1Pod) -> V1Pod: ...
+    def create_namespaced_pod(
+        self,
+        namespace: str,
+        body: V1Pod,
+        *,
+        _request_timeout: _RequestTimeout | None = None,
+    ) -> V1Pod: ...
     def read_namespaced_pod(
-        self, name: str, namespace: str, *, _request_timeout: float | None = None
+        self,
+        name: str,
+        namespace: str,
+        *,
+        _request_timeout: _RequestTimeout | None = None,
     ) -> V1Pod: ...
     def delete_namespaced_pod(
-        self, name: str, namespace: str, *, body: V1DeleteOptions | None = None
+        self,
+        name: str,
+        namespace: str,
+        *,
+        body: V1DeleteOptions | None = None,
+        _request_timeout: _RequestTimeout | None = None,
     ) -> object: ...
     def read_namespaced_service(self, name: str, namespace: str) -> V1Service: ...
     def create_namespace(self, body: V1Namespace) -> V1Namespace: ...

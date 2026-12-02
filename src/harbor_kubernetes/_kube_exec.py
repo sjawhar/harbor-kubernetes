@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import socket
 import ssl
 import time
 from collections.abc import Mapping, Sequence
-from typing import cast, override
+from typing import cast, final, override
 
 import certifi
 from kubernetes import client as k8s_client
@@ -14,16 +15,63 @@ from websocket import (
     ABNF,
     WebSocket,
     WebSocketBadStatusException,
+    WebSocketProxyException,
     WebSocketTimeoutException,
+    enableTrace,
 )
+
+
+@final
+class _UpgradeSocket:
+    """Apply the HTTP upgrade deadline to reads that bypass WebSocket._recv."""
+
+    def __init__(self, raw: socket.socket, timeout: float) -> None:
+        self.raw = raw
+        self.deadline = time.monotonic() + timeout
+        self.close = raw.close
+        self.fileno = raw.fileno
+        self.gettimeout = raw.gettimeout
+        self.send = raw.send
+
+    def recv(self, size: int) -> bytes:
+        remaining = self.deadline - time.monotonic()
+        if remaining <= 0:
+            raise WebSocketTimeoutException("Kubernetes exec HTTP upgrade timed out")
+        self.raw.settimeout(remaining)
+        return self.raw.recv(size)
 
 
 class _DeadlineSocket(WebSocket):
     """Keep a deadline even when a frame arrives in several socket reads."""
 
-    def __init__(self, ssl_options: dict[str, object]) -> None:
+    def __init__(self, ssl_options: dict[str, object], timeout: float) -> None:
+        self._upgrade_timeout: float | None = timeout
+        self._socket: socket.socket | _UpgradeSocket | None = None
         super().__init__(sslopt=ssl_options)  # pyright: ignore[reportUnknownMemberType]
         self.read_deadline: float = 0
+
+    @property
+    @override
+    def sock(self) -> socket.socket | _UpgradeSocket | None:
+        return self._socket
+
+    @sock.setter
+    def sock(self, value: socket.socket | None) -> None:  # pyright: ignore[reportIncompatibleVariableOverride]
+        # WebSocket.connect assigns the socket after TCP, proxy and TLS setup,
+        # before reading the HTTP response. It does this again on redirects.
+        timeout = self._upgrade_timeout
+        self._socket = (
+            _UpgradeSocket(value, timeout)
+            if value is not None and timeout is not None
+            else value
+        )
+
+    def finish_upgrade(self, timeout: float) -> None:
+        self._upgrade_timeout = None
+        if isinstance(self._socket, _UpgradeSocket):
+            self._socket = self._socket.raw
+        self.settimeout(timeout)
+        self.read_deadline = time.monotonic() + timeout
 
     @override
     def _recv(self, bufsize: int) -> bytes:
@@ -42,6 +90,7 @@ def _connect_socket(
 ) -> _DeadlineSocket:
     # Mirror Kubernetes create_websocket's auth, TLS and proxy options. It does
     # not pass a timeout to WebSocket.connect, even for _request_timeout calls.
+    enableTrace(False)
     headers = headers or {}
     protocol = headers.get("sec-websocket-protocol", "v4.channel.k8s.io")
     header = [f"sec-websocket-protocol: {protocol}"]
@@ -66,15 +115,24 @@ def _connect_socket(
     }
     if configuration.proxy or configuration.proxy_headers:
         options = ws_client.websocket_proxycare(options, configuration, url, headers)
-    socket = _DeadlineSocket(ssl_options)
+    websocket = _DeadlineSocket(ssl_options, timeout)
     try:
-        socket.connect(url, **options)  # pyright: ignore[reportUnknownMemberType]
+        websocket.connect(url, **options)  # pyright: ignore[reportUnknownMemberType]
+    except WebSocketProxyException as error:
+        if any(
+            isinstance(cause, (TimeoutError, WebSocketTimeoutException))
+            for cause in (error.__cause__, error.__context__)
+        ):
+            raise WebSocketTimeoutException(
+                "Kubernetes exec proxy CONNECT timed out"
+            ) from error
+        raise
     except WebSocketBadStatusException as error:
         raise k8s_client.ApiException(
             status=error.status_code, reason=str(error)
         ) from error
-    socket.read_deadline = time.monotonic() + timeout
-    return socket
+    websocket.finish_upgrade(timeout)
+    return websocket
 
 
 class _BoundedWSClient(ws_client.WSClient):

@@ -10,20 +10,26 @@ import signal
 import stat
 import subprocess
 import sys
+import threading
 import time
 from collections.abc import Callable, Iterator
 from pathlib import Path
-from typing import final, override
+from typing import BinaryIO, final, override
 
 import pytest
 from kubernetes import client as k8s_client
 from websocket import WebSocketConnectionClosedException, WebSocketTimeoutException
 
 from harbor_kubernetes import environment as env_module
-from harbor_kubernetes.environment import KubernetesEnvironment, KubernetesPodGoneError
+from harbor_kubernetes.environment import (
+    KubernetesApis,
+    KubernetesEnvironment,
+    KubernetesPodGoneError,
+)
 from harbor_kubernetes.testing import FakeCluster, FakeExecStream, fake_environment
 from harbor_kubernetes.transport import TIMEOUT_EXIT_CODE, TIMEOUT_KILL_AFTER_SEC
 
+_PREPARE = "harbor-detach-prepare"
 _START = "harbor-detach-start"
 _STATUS = "harbor-detach-status"
 _READ = "harbor-detach-read"
@@ -63,8 +69,13 @@ class _LocalPod(FakeCluster):
         self.state: Path | None = None
         self.read_modes: list[int] = []
         self.allow_attached = False
-        self.on_first_status: Callable[[], None] | None = None
+        self.on_first_status: Callable[[], object] | None = None
         self.release: Callable[[], None] | None = None
+        self.defer_stage: str | None = None
+        self.deferred_argv: list[str] | None = None
+        self.on_deferred: Callable[[], object] | None = None
+        self.replace_after_prepare: str | None = None
+        self.route_start_to_replacement = False
         self.replace_after_start: str | None = None
         self.identity_change: str | None = None
 
@@ -83,12 +94,11 @@ class _LocalPod(FakeCluster):
             if self.identity_change == "container"
             else "containerd://original"
         )
-        # container_id is present on the generated status model, not in the base stub.
-        setattr(main, "container_id", container_id)
+        main.container_id = container_id
         return pod
 
     @override
-    def open_exec(
+    def open_exec_bounded(
         self,
         pod: str,
         namespace: str,
@@ -108,6 +118,11 @@ class _LocalPod(FakeCluster):
             if self.state is None:
                 self.state = state
             assert self.state == state, "all stages must address one command directory"
+            if stage == _START and self.route_start_to_replacement:
+                self.identity_change = "container"
+                receiver = self.scratch / "replacement"
+                receiver.mkdir()
+                state = receiver / state.name
             argv = [*command[:4], str(state), *command[5:]]
         else:
             stage = _ATTACHED
@@ -128,6 +143,11 @@ class _LocalPod(FakeCluster):
                     fail(loss)
                 raise AssertionError("a long command opened an attached stream")
             fault = self.faults.pop(stage, None)
+            if stage == self.defer_stage:
+                self.deferred_argv = argv
+                if self.on_deferred is not None:
+                    self.on_deferred()
+                fail(WebSocketConnectionClosedException(f"{stage} response was lost"))
             if stage == _STATUS and self.on_first_status is not None:
                 ready, self.on_first_status = self.on_first_status, None
                 ready()
@@ -145,8 +165,11 @@ class _LocalPod(FakeCluster):
                 check=False,
                 timeout=5,
             )
+            if stage == _PREPARE:
+                self.identity_change = self.replace_after_prepare
             if stage == _START:
-                self.identity_change = self.replace_after_start
+                if self.replace_after_start is not None:
+                    self.identity_change = self.replace_after_start
                 if fault is not None:
                     fail(fault)
             return done.returncode, done.stdout, done.stderr
@@ -179,14 +202,22 @@ def _wait_for_file(path: Path, seconds: float = 3) -> None:
         time.sleep(0.01)
 
 
+def _assert_permit_removed(pod: _LocalPod) -> None:
+    assert pod.state is not None
+    assert not pod.state.with_suffix(".permit").exists()
+
+
 def _assert_read_and_cleanup(pod: _LocalPod) -> None:
     assert pod.stages.count(_START) == 1
+    assert pod.stages.count(_PREPARE) == 1
+    assert pod.stages.index(_PREPARE) < pod.stages.index(_START)
     assert _ATTACHED not in pod.stages
     assert (
         pod.stages.index(_STATUS) < pod.stages.index(_READ) < pod.stages.index(_CLEANUP)
     )
     assert pod.read_modes and set(pod.read_modes) == {0o700}
     assert pod.state is not None and not pod.state.exists()
+    _assert_permit_removed(pod)
     assert all(stream.closed for stream in pod.streams)
 
 
@@ -267,9 +298,13 @@ async def test_detached_exec_missing_start_mark_reports_supervisor_stderr(
 ) -> None:
     environment, pod = detached
     monkeypatch.setattr(env_module, "DETACHED_START_TIMEOUT_SEC", 0.3, raising=False)
+    setsid = shutil.which("setsid")
+    assert setsid is not None
     _test_executable(
         tmp_path / "setsid",
-        "#!/bin/sh\necho 'supervisor cannot create session' >&2\nexit 19\n",
+        '#!/bin/sh\nif [ "$4" = harbor-detach-supervisor ]; then\n'
+        + "echo 'supervisor cannot create session' >&2\nexit 19\nfi\n"
+        + f'exec {shlex.quote(setsid)} "$@"\n',
     )
     monkeypatch.setenv("PATH", f"{tmp_path}{os.pathsep}{os.environ['PATH']}")
     with pytest.raises(RuntimeError, match="supervisor cannot create session"):
@@ -307,7 +342,157 @@ async def test_detached_exec_never_polls_or_signals_a_replaced_or_missing_pod(
     pod.replace_after_start = change
     with pytest.raises(KubernetesPodGoneError):
         await asyncio.wait_for(environment.exec("exit 0", timeout_sec=None), 8)
-    assert pod.stages == [_START]
+    assert pod.stages == [_PREPARE, _START]
+
+
+async def test_detached_exec_does_not_launch_if_prepare_identity_changed(
+    detached: tuple[KubernetesEnvironment, _LocalPod], tmp_path: Path
+) -> None:
+    environment, pod = detached
+    pod.replace_after_prepare = "uid"
+    marker = tmp_path / "launched"
+    with pytest.raises(KubernetesPodGoneError):
+        await asyncio.wait_for(environment.exec(f"touch {shlex.quote(str(marker))}"), 5)
+    assert pod.stages == [_PREPARE]
+    assert not marker.exists()
+
+
+async def test_detached_exec_refuses_start_routed_to_a_replacement_after_identity_get(
+    detached: tuple[KubernetesEnvironment, _LocalPod], tmp_path: Path
+) -> None:
+    environment, pod = detached
+    pod.route_start_to_replacement = True
+    marker = tmp_path / "launched"
+    with pytest.raises(KubernetesPodGoneError):
+        await asyncio.wait_for(environment.exec(f"touch {shlex.quote(str(marker))}"), 5)
+    assert pod.stages == [_PREPARE, _START]
+    assert not marker.exists()
+    assert not list((tmp_path / "replacement").iterdir())
+
+
+async def test_detached_exec_late_start_cannot_launch_after_cancellation(
+    detached: tuple[KubernetesEnvironment, _LocalPod], tmp_path: Path
+) -> None:
+    environment, pod = detached
+    pod.defer_stage = _START
+    first_poll = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    pod.on_first_status = lambda: loop.call_soon_threadsafe(first_poll.set)
+    marker = tmp_path / "launched"
+    task = asyncio.create_task(environment.exec(f"touch {shlex.quote(str(marker))}"))
+    try:
+        await asyncio.wait_for(first_poll.wait(), 3)
+    finally:
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, 5)
+    assert pod.injected == [_START]
+    assert pod.stages.count(_START) == 1
+    assert pod.state is not None and not pod.state.exists()
+    _assert_permit_removed(pod)
+    assert pod.deferred_argv is not None
+    late = await asyncio.to_thread(
+        subprocess.run, pod.deferred_argv, capture_output=True, check=False, timeout=3
+    )
+    assert late.returncode != 0
+    assert b"launch permit is missing or revoked" in late.stderr
+    assert not marker.exists()
+    assert not pod.state.exists()
+
+
+async def test_detached_exec_late_prepare_expires_after_cancellation(
+    detached: tuple[KubernetesEnvironment, _LocalPod], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    environment, pod = detached
+    monkeypatch.setattr(env_module, "_DETACHED_PERMIT_TTL_SEC", 0.5)
+    pod.defer_stage = _PREPARE
+    failure_ready = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    # Cancel immediately after the worker reports a lost reply, before cleanup.
+    task = asyncio.create_task(environment.exec("exit 99"))
+
+    def cancel_prepare() -> None:
+        task.cancel()
+        failure_ready.set()
+
+    pod.on_deferred = lambda: loop.call_soon_threadsafe(cancel_prepare)
+    await asyncio.wait_for(failure_ready.wait(), 3)
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(task, 5)
+    assert pod.stages == [_PREPARE, _CLEANUP]
+    assert pod.deferred_argv is not None
+    late = await asyncio.to_thread(
+        subprocess.run, pod.deferred_argv, capture_output=True, check=False, timeout=3
+    )
+    assert late.returncode == 0, late.stderr
+    assert pod.state is not None and not pod.state.exists()
+    permit = pod.state.with_suffix(".permit")
+    assert permit.exists()
+    async with asyncio.timeout(3):
+        while permit.exists():
+            await asyncio.sleep(0.02)
+
+
+async def test_detached_exec_failed_status_publication_ends_untimed_polling(
+    detached: tuple[KubernetesEnvironment, _LocalPod],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    environment, pod = detached
+    mv = shutil.which("mv")
+    assert mv is not None
+    _test_executable(
+        tmp_path / "mv",
+        '#!/bin/sh\nif [ "$3" = status.tmp ]; then\n'
+        + "echo 'status rename failed: No space left on device' >&2\nexit 1\nfi\n"
+        + f'exec {shlex.quote(mv)} "$@"\n',
+    )
+    monkeypatch.setenv("PATH", f"{tmp_path}{os.pathsep}{os.environ['PATH']}")
+    # A process left in the command group must not keep the supervisor's lock.
+    with pytest.raises(
+        RuntimeError,
+        match=r"(?s)supervisor exited without publishing status.*status rename failed",
+    ):
+        await asyncio.wait_for(environment.exec("sleep 6 & exit 0"), 4)
+    assert pod.stages.count(_START) == 1
+    assert _READ not in pod.stages
+    assert pod.stages[-1] == _CLEANUP
+    assert pod.state is not None and not pod.state.exists()
+    _assert_permit_removed(pod)
+
+
+async def test_detached_result_files_stay_open_until_cancelled_read_finishes(
+    detached: tuple[KubernetesEnvironment, _LocalPod], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    environment, pod = detached
+    loop = asyncio.get_running_loop()
+    loop_thread = threading.get_ident()
+    started = asyncio.Event()
+    release = threading.Event()
+    files: list[BinaryIO] = []
+    read = env_module._read_detached_output  # pyright: ignore[reportPrivateUsage]
+
+    def blocked_read(stdout: BinaryIO, stderr: BinaryIO) -> tuple[str, str]:
+        assert threading.get_ident() != loop_thread
+        files.extend((stdout, stderr))
+        loop.call_soon_threadsafe(started.set)
+        assert release.wait(5)
+        return read(stdout, stderr)
+
+    monkeypatch.setattr(env_module, "_read_detached_output", blocked_read)
+    task = asyncio.create_task(environment.exec("printf out; printf err >&2"))
+    try:
+        await asyncio.wait_for(started.wait(), 3)
+        task.cancel()
+        await asyncio.sleep(0)
+        assert not task.done()
+        assert len(files) == 2 and all(not file.closed for file in files)
+    finally:
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, 5)
+    assert all(file.closed for file in files)
+    assert pod.state is not None and not pod.state.exists()
 
 
 _STUBBORN_CHILD = """
@@ -414,6 +599,29 @@ async def test_detached_exec_at_120_seconds_uses_one_attached_exec(
         environment.exec("echo attached", timeout_sec=120), 8
     )
     assert (result.stdout, result.stderr, result.return_code) == ("attached\n", "", 0)
+    assert pod.stages == [_ATTACHED]
+
+
+async def test_detached_exec_requires_explicit_bounded_opener(
+    detached: tuple[KubernetesEnvironment, _LocalPod], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    environment, pod = detached
+    pod.allow_attached = True
+
+    def attached(
+        pod_name: str, namespace: str, argv: list[str], stdin: bool
+    ) -> FakeExecStream:
+        return pod.open_exec(pod_name, namespace, argv, stdin)
+
+    monkeypatch.setattr(
+        environment, "_connected_apis", KubernetesApis(pod, pod, attached)
+    )
+    result = await environment.exec("echo attached", timeout_sec=120)
+    assert (result.stdout, result.stderr, result.return_code) == ("attached\n", "", 0)
+    with pytest.raises(
+        RuntimeError, match=r"requires KubernetesApis\.open_exec_bounded"
+    ):
+        await environment.exec("exit 99")
     assert pod.stages == [_ATTACHED]
 
 

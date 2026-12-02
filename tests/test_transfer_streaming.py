@@ -202,6 +202,24 @@ async def test_streaming_source_truncated_after_advertising_raises_and_closes(
     assert stream.closed
 
 
+async def test_streaming_upload_preserves_readable_size_zero_source(
+    tmp_path: Path, staging_files: list[tuple[IO[Any], int]]
+) -> None:
+    source = Path("/proc/version")
+    if not source.is_file() or source.stat().st_size != 0:
+        pytest.skip("requires Linux procfs with a size-zero /proc/version")
+    expected = source.read_bytes()
+    assert expected
+    stream = _TrackedStream()
+    environment = fake_environment(
+        KubernetesEnvironment, tmp_path, _TransferPod(stream)
+    )
+    await environment.upload_file(source, "/remote")
+    assert stream.advertised == len(expected)
+    assert stream.stdin == expected and stream.closed
+    _assert_staging_closed(staging_files)
+
+
 @dataclass(frozen=True)
 class _Frame:
     data: bytes
@@ -297,10 +315,8 @@ def test_exec_opener_does_not_capture_duplicate_frames(
     client, _ = exec_socket
     assert collect_output(client) == (b"out\x00\xff", b"err\xfe")
     assert return_code(client) == 0
-    # The repository typing stub omits this public Kubernetes method.
-    read_all = getattr(client, "read_all")
     with pytest.raises(TypeError, match="not capture"):
-        read_all()
+        client.read_all()
 
 
 def test_exec_opener_names_the_main_container(
