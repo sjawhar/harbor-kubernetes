@@ -815,6 +815,17 @@ async def test_a_uid_with_no_account_never_runs_the_command(
     )
 
 
+@pytest.mark.parametrize("timeout_sec", [120, None], ids=["attached", "detached"])
+@pytest.mark.parametrize("user", ["-", "--login"])
+async def test_an_option_like_user_name_is_rejected_before_exec(
+    tmp_path: Path, timeout_sec: int | None, user: str
+) -> None:
+    environment = _environment(tmp_path, FakeCluster())
+
+    with pytest.raises(ValueError, match="starts with '-'"):
+        await environment.exec("exit 0", user=user, timeout_sec=timeout_sec)
+
+
 async def test_a_file_round_trips_byte_exact_with_its_mode(tmp_path: Path) -> None:
     environment = _environment(tmp_path, FakeCluster())
     await environment.start(False)

@@ -28,12 +28,16 @@ has ended.
 Commands with no timeout or a timeout over 120 seconds run detached in the main
 container. A lost exec connection does not stop the command: the runner reconnects
 to check its status and read its output. The task image needs Bash, GNU coreutils,
-and `setsid` and `flock` from util-linux. Running as a non-root user also needs
-`getent` and `setpriv`. The runner prepares a single-use launch permit in the main
-container. Start requires that permit, and cancellation can revoke it before the
-command starts. The container opens the command's files in a root-only directory
-under `/tmp` before changing users. If the supervisor exits without saving the
-result, the runner reports an error instead of polling indefinitely.
+and `setsid` and `flock` from util-linux. For non-root commands, both modes use
+util-linux `su` to run `/bin/bash` with the image's PAM environment and limits.
+Detached commands use `su --session-command` to stay in the command's process group.
+Numeric user IDs require `getent` to look up the account name.
+
+The runner prepares a single-use launch permit in the main container. Start requires
+that permit, and cancellation can revoke it before the command starts. The container
+opens the command's files in a root-only directory under `/tmp` before changing
+users. If the supervisor exits without saving the result, the runner reports an
+error instead of polling indefinitely.
 On cancellation or a client timeout, the runner sends SIGTERM and then SIGKILL
 to the command's process group and removes the directory if the same container
 is still reachable. A timeout of 120 seconds or less uses one attached exec.
@@ -171,7 +175,8 @@ needs permission to create, get, and delete pods and open pod exec streams.
 The fixture uses the Job's namespace and `ubuntu:24.04` by default.
 Set `HARBOR_E2E_SERVICE_ACCOUNT`, `HARBOR_E2E_NAMESPACE`, or `HARBOR_E2E_IMAGE`
 to override those defaults. Use an image that runs as root and provides Bash,
-GNU coreutils, `setsid`, `flock`, `setpriv`, `getent`, and the `nobody` account.
+GNU coreutils, `setsid`, `flock`, util-linux `su` with PAM and `--session-command`
+support, and the `nobody` account.
 The Job must be able to reach the Kubernetes API, and the test pod must be able
 to schedule and pull its image. If placement requires the Job's settings, set
 `HARBOR_E2E_RUNNER_POD_NAME` with the Kubernetes downward API from `metadata.name`.

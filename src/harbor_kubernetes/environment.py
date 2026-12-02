@@ -416,26 +416,35 @@ def _retryable_detached_error(error: Exception) -> bool:
     return status in (0, 408, 429) or (status is not None and 500 <= status < 600)
 
 
+def _as_user_command(script: str, user: str | int | None, *, detached: bool) -> str:
+    if user == "":
+        raise ValueError("an empty user names no account: `su ''` would be root")
+    if isinstance(user, str) and user.startswith("-"):
+        raise ValueError(
+            f"user name {user!r} starts with '-': `su` may parse it as an option"
+        )
+    if user is None or user in ("root", 0):
+        return script
+    # Keep the PAM session but leave the command in the group we can signal.
+    option = "--session-command" if detached else "-c"
+    if isinstance(user, int):
+        lookup = (
+            f'account="$(getent passwd {user} | cut -d: -f1)" '
+            '&& [ -n "$account" ] '
+            f"|| {{ echo 'uid {user} has no account in this image' >&2; "
+            "exit 1; }; "
+        )
+        account = '"$account"'
+    else:
+        lookup = ""
+        account = shlex.quote(user)
+    return f"{lookup}su {account} -s /bin/bash {option} {shlex.quote(script)}"
+
+
 def _as_detached_command(
     script: str, user: str | int | None, timeout_sec: int | None
 ) -> str:
-    if user == "":
-        raise ValueError("an empty user names no account: `su ''` would be root")
-    if user is not None and user not in ("root", 0):
-        missing = (
-            f"uid {user} has no account in this image"
-            if isinstance(user, int)
-            else f"user {user!r} has no account in this image"
-        )
-        script = (
-            f"record=$(getent passwd -- {shlex.quote(str(user))}) "
-            f"|| {{ echo {shlex.quote(missing)} >&2; exit 1; }}; "
-            "IFS=: read -r account password uid gid gecos home shell <<EOF\n"
-            "$record\nEOF\n"
-            'exec setpriv --reuid="$uid" --regid="$gid" --init-groups -- '
-            'env HOME="$home" SHELL=/bin/bash USER="$account" LOGNAME="$account" '
-            f"sh -c {shlex.quote(script)}"
-        )
+    script = _as_user_command(script, user, detached=True)
     if timeout_sec is not None:
         # GNU timeout becomes the existing group leader, so both its timeout
         # and a separate exec's signals reach the same group.
@@ -1670,19 +1679,7 @@ class KubernetesEnvironment(BaseEnvironment):
             script = f"env {assignments} {script}"
         if cwd:
             script = f"cd {shlex.quote(cwd)} && {script}"
-        if isinstance(user, str) and not user:
-            raise ValueError("an empty user names no account: `su ''` would be root")
-        if user is not None and user not in ("root", 0):
-            if isinstance(user, int):
-                script = (
-                    f'account="$(getent passwd {user} | cut -d: -f1)" '
-                    + '&& [ -n "$account" ] '
-                    + f"|| {{ echo 'uid {user} has no account in this image' >&2; "
-                    + "exit 1; }; "
-                    + f'su "$account" -s /bin/bash -c {shlex.quote(script)}'
-                )
-            else:
-                script = f"su {shlex.quote(user)} -s /bin/bash -c {shlex.quote(script)}"
+        script = _as_user_command(script, user, detached=False)
         if timeout_sec:
             script = (
                 f"timeout -k {TIMEOUT_KILL_AFTER_SEC} {timeout_sec} "
