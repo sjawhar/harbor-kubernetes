@@ -58,12 +58,14 @@ script uses only the recorded process identities and `/proc`. It does not need
 the command directory, the state root, `/run`, or the supervisor.
 
 Before SIGTERM, the runner takes a snapshot of group members. The SIGTERM
-request refreshes the snapshot, and the runner keeps the earlier one in case
-the reply is lost. The runner waits for the grace period locally before it
-requests SIGKILL. Either signal requires a matching group leader or, if the
-leader is gone, a recorded member with the same PID, start time, session, and
-process group. Cleanup is separate and removes state only through validated
-paths. It leaves unsafe paths alone.
+request refreshes it, and the runner keeps the earlier snapshot in case the
+reply is lost. The runner retries either signal within a short budget and waits
+locally for the grace period after the SIGTERM operation before requesting
+SIGKILL. Each attempt requires a matching group leader or, if the leader is
+gone, a recorded member with the same PID, start time, session, and process
+group. Cleanup is separate and removes state only through validated paths.
+Before it has a start mark, the runner warns and leaves the command directory
+intact if it cannot validate the mark or confirm that none exists.
 
 The package has no dependency on a particular Harbor host. It works with a normal
 `harbor run` from a machine that has Kubernetes credentials, as well as from a service

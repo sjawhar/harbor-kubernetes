@@ -976,7 +976,6 @@ async def test_detached_exec_does_not_signal_after_losing_state_without_valid_pr
 
     assert not term.exists()
     assert _running(int(ready.read_text(encoding="ascii")))
-    assert pod.stages[-1] == _CLEANUP
     _assert_permit_removed(pod)
 
 
@@ -1070,7 +1069,8 @@ class _InertCancelTransport:
         }
         self.container = "original"
         self.state_fault: str | None = None
-        self.lose_term_reply = False
+        self.fail_term_once = False
+        self.lose_term_reply_once = False
         self.on_term: Callable[[], None] | None = None
         self.term_at: float | None = None
         self.polling = asyncio.Event()
@@ -1156,6 +1156,9 @@ class _InertCancelTransport:
         assert stage == _SIGNAL
         action = args[0]
         self.operations.append(action)
+        if action == "TERM" and self.fail_term_once:
+            self.fail_term_once = False
+            raise WebSocketConnectionClosedException("TERM request did not arrive")
         done = self._signal(script, stage, args)
         for reading in self.audit.read_text(encoding="ascii").splitlines():
             assert reading == f"{action} -{self.pgid}"
@@ -1163,8 +1166,10 @@ class _InertCancelTransport:
             if action == "TERM":
                 self.term_at = asyncio.get_running_loop().time()
                 if self.on_term is not None:
-                    self.on_term()
-                if self.lose_term_reply:
+                    on_term, self.on_term = self.on_term, None
+                    on_term()
+                if self.lose_term_reply_once:
+                    self.lose_term_reply_once = False
                     raise WebSocketConnectionClosedException("TERM reply was lost")
             elif action == "KILL":
                 assert self.term_at is not None
@@ -1222,13 +1227,24 @@ async def test_detached_exec_signals_across_unusable_state(
     assert transport.delivered == ["TERM", "KILL"]
 
 
+async def test_detached_exec_retries_term_after_transient_delivery_failure(
+    tmp_path: Path,
+) -> None:
+    transport = _InertCancelTransport(tmp_path)
+    transport.fail_term_once = True
+
+    await _interrupt_inert_exec(transport, "cancel")
+
+    assert transport.delivered == ["TERM", "KILL"]
+
+
 @pytest.mark.parametrize("interrupt", ["cancel", "deadline"])
 @pytest.mark.parametrize("lose_reply", [False, True], ids=["reply", "lost-reply"])
 async def test_detached_exec_kills_recorded_member_after_leader_exits(
     interrupt: str, lose_reply: bool, tmp_path: Path
 ) -> None:
     transport = _InertCancelTransport(tmp_path)
-    transport.lose_term_reply = lose_reply
+    transport.lose_term_reply_once = lose_reply
 
     def leader_exits() -> None:
         del transport.procs[transport.pgid]
@@ -1236,8 +1252,103 @@ async def test_detached_exec_kills_recorded_member_after_leader_exits(
 
     transport.on_term = leader_exits
     await _interrupt_inert_exec(transport, interrupt)
-    assert transport.operations == ["snapshot", "TERM", "KILL", "cleanup"]
-    assert transport.delivered == ["TERM", "KILL"]
+    signals = ["TERM", "TERM", "KILL"] if lose_reply else ["TERM", "KILL"]
+    assert transport.delivered == signals
+    assert transport.operations == ["snapshot", *signals, "cleanup"]
+
+
+@pytest.mark.parametrize(
+    ("fault", "diagnostic"),
+    [
+        ("lock-error", "could not acquire launch lock"),
+        ("outage", "Lost detached exec cancel during an outage"),
+        ("missing-receiver", "Unsafe detached exec state path"),
+        ("unreadable", "Unsafe detached exec state path"),
+        ("empty", ""),
+        ("invalid", "invalid process group"),
+        ("transient-no-mark", None),
+    ],
+)
+async def test_detached_exec_retains_state_when_start_mark_is_unconfirmed(
+    fault: str, diagnostic: str | None, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    transport = _InertCancelTransport(tmp_path)
+    state_root = transport.runtime / Path(STATE_ROOT).name
+    state_root.mkdir(mode=0o700)
+    directory = state_root / "harbor-exec-unconfirmed"
+    directory.mkdir(mode=0o700)
+    if fault != "missing-receiver":
+        directory.with_suffix(".receiver").mkdir(mode=0o700)
+    stdin = directory / "stdin"
+    stdin.touch()
+    supervisor_stderr = directory / "supervisor.stderr"
+    supervisor_stderr.write_bytes(b"saved diagnostic\n")
+    started = directory / "started"
+    if fault == "unreadable":
+        started.mkdir()
+    elif fault == "empty":
+        started.touch()
+    elif fault == "invalid":
+        started.write_bytes(b"1 101\n")
+    elif fault != "transient-no-mark":
+        started.write_bytes(f"{transport.pgid} 101\n".encode())
+    original_error = RuntimeError("original status failure")
+    fail_once = fault == "transient-no-mark"
+
+    async def run(
+        argv: list[str],
+        *,
+        attempt_timeout_sec: float,
+        stdout_sink: BinaryIO | None = None,
+        stderr_sink: BinaryIO | None = None,
+    ) -> tuple[int, bytes, bytes]:
+        nonlocal fail_once
+        assert 0 < attempt_timeout_sec <= transport.timing.attempt_sec
+        assert stdout_sink is None and stderr_sink is None
+        _, _, script, stage, *_ = argv
+        if stage in {_PREPARE, _START}:
+            return 0, b"", b""
+        if stage == _STATUS:
+            raise original_error
+        # Only the revoke and removal scripts run, against fixture state.
+        assert stage in {_CANCEL, _CLEANUP}
+        if stage == _CANCEL:
+            if fault == "lock-error":
+                return 1, b"", b"could not acquire launch lock"
+            if fault == "outage" or fail_once:
+                fail_once = False
+                raise WebSocketConnectionClosedException("cancel stream unavailable")
+        done = subprocess.run(
+            [
+                "sh",
+                "-c",
+                _remap_detached_path_assignments(script, transport.runtime),
+                stage,
+                str(directory),
+            ],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            check=False,
+            timeout=3,
+        )
+        return done.returncode, done.stdout, done.stderr
+
+    detached = DetachedExec(
+        run, transport.identity, transport.timing, pod_label="inert test pod"
+    )
+    with pytest.raises(RuntimeError) as failure:
+        await detached.run("inert command", needs_su=False, deadline=asyncio.timeout(3))
+    assert failure.value is original_error
+    warning = "Could not confirm detached exec start mark"
+    if diagnostic is None:
+        assert not directory.exists()
+        assert warning not in caplog.text
+    else:
+        assert supervisor_stderr.read_bytes() == b"saved diagnostic\n"
+        assert stdin.exists() == (fault in {"lock-error", "outage"})
+        assert any(
+            warning in message and diagnostic in message for message in caplog.messages
+        )
 
 
 @pytest.mark.parametrize(

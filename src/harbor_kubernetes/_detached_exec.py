@@ -309,8 +309,11 @@ if private_dir "$directory"; then
     umask 077
     (
         flock -x -w 1 9 && rm -f -- stdin || exit
-        if [ -f started ] && private_dir "$receiver"; then
-            cat -- started
+        if present started; then
+            private_dir "$receiver" || unsafe "$receiver"
+            [ ! -L started ] && [ -f started ] || unsafe "$directory/started"
+            # Even an empty mark file must give Python something to reject.
+            cat -- started && printf '\n'
         fi
     ) 9>>lock
 fi
@@ -742,22 +745,14 @@ class DetachedExec:
             return await run_file_work(partial(_decode_files, stdout, stderr))
 
     async def _cleanup(self, *, cancel: bool) -> None:
+        # Give each operation a fresh budget even if the caller's deadline expired.
         budget = 2 * self._timing.attempt_sec
 
-        async def best_effort(
-            stage: str, script: str, *args: str, retry: bool = True
-        ) -> bytes:
-            # Use a fresh, short budget even when the caller's deadline expired.
+        async def best_effort(stage: str, script: str, *args: str) -> bytes:
             try:
-                if retry:
-                    stdout, _ = await self._retry(
-                        None, stage, script, *args, outage_sec=budget
-                    )
-                else:
-                    async with asyncio.timeout(budget):
-                        stdout, _ = await self._checked_exchange(
-                            None, stage, script, *args
-                        )
+                stdout, _ = await self._retry(
+                    None, stage, script, *args, outage_sec=budget
+                )
             except KubernetesPodGoneError:
                 raise
             except _StateMissingError:
@@ -773,14 +768,25 @@ class DetachedExec:
             if cancel:
                 group = self._group
                 if group is None:
-                    mark = await best_effort(
-                        "cancel", _REVOKE_UNCONFIRMED, self._directory
-                    )
-                    if mark:
-                        try:
+                    try:
+                        mark, _ = await self._retry(
+                            None,
+                            "cancel",
+                            _REVOKE_UNCONFIRMED,
+                            self._directory,
+                            outage_sec=budget,
+                        )
+                        if mark:
                             group = _Group.from_mark(mark)
-                        except (ValueError, RuntimeError) as error:
-                            _LOG.warning("Invalid detached exec start mark: %s", error)
+                    except KubernetesPodGoneError:
+                        raise
+                    except (ValueError, RuntimeError, *_ATTEMPT_ERRORS) as error:
+                        _LOG.warning(
+                            "Could not confirm detached exec start mark for %s: %s",
+                            self._directory,
+                            error,
+                        )
+                        return
                 if group is not None:
                     proof = (str(group.pgid), str(group.start_time))
                     # The TERM exec refreshes the snapshot. Keep an earlier
@@ -795,7 +801,6 @@ class DetachedExec:
                         "TERM",
                         *proof,
                         *backup_members,
-                        retry=False,
                     )
                     await asyncio.sleep(self._timing.grace_sec)
                     members = dict.fromkeys((*_member_proofs(fresh), *backup_members))
