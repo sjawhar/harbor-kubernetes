@@ -21,7 +21,7 @@ import pytest
 from harbor_kubernetes.transport import (
     UPLOAD_DIR_SCRIPT,
     UPLOAD_FILE_SCRIPT,
-    pack_directory,
+    write_directory_archive,
 )
 
 # 1.5 MiB: more than one read buffer of GNU head and more than the 512 KiB file-size
@@ -156,7 +156,10 @@ def _archive_of(payload: bytes, tmp_path: Path) -> bytes:
     source = tmp_path / "source"
     source.mkdir()
     (source / "data.bin").write_bytes(payload)
-    return pack_directory(source)
+    with (tmp_path / "upload.tar").open("w+b") as archive:
+        write_directory_archive(source, archive)
+        archive.seek(0)
+        return archive.read()
 
 
 @pytest.mark.parametrize("directory", [False, True])

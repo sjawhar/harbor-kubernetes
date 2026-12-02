@@ -1,4 +1,4 @@
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from datetime import datetime
 
 class Configuration:
@@ -6,6 +6,7 @@ class Configuration:
 
 class ApiClient:
     configuration: Configuration
+    request: Callable[..., object]
     def __init__(self, configuration: Configuration | None = None) -> None: ...
     def close(self) -> None: ...
 

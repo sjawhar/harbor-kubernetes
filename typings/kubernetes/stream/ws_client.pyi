@@ -1,3 +1,5 @@
+from kubernetes.client import Configuration
+
 class _WebSocket:
     def ping(self, payload: str | bytes = "") -> None: ...
 
@@ -13,3 +15,7 @@ class WSClient:
     @property
     def returncode(self) -> int | None: ...
     def close(self) -> None: ...
+
+def websocket_call(
+    configuration: Configuration, _method: str, url: str, **kwargs: object
+) -> object: ...

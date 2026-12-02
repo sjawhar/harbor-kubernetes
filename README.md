@@ -8,8 +8,17 @@ the API server to accept one artifact-sized WebSocket frame. Receivers consume t
 advertised byte count rather than waiting for stdin EOF, and reject short input. A
 receiver also reads the whole advertised byte count when one of its steps fails, so a
 failed upload fails at once rather than waiting on input that nobody reads.
-Directory archives are staged in a temporary file for length verification before
-extraction. Each exec stream closes on a dedicated thread, so a close that waits for the
+The receiver stages uploaded directory archives in a temporary file to verify their
+length before extraction.
+
+On the runner, file uploads read the source directly. Directory uploads stage a tar
+archive on disk. Downloads stage the received data on disk and write the destination
+only after the remote command succeeds. Set the runner's `TMPDIR` to a disk-backed
+directory with room for the temporary files of all concurrent transfers. File data
+moves in bounded chunks, but `exec()` still returns stdout and stderr in memory as
+an `ExecResult`.
+
+Each exec stream closes on a dedicated thread, so a close that waits for the
 server does not hold the event loop. When a command is cancelled while its exec is still
 opening, the stream that opens later is closed the same way, even after the event loop
 has ended.

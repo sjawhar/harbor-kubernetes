@@ -4,21 +4,33 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import io
 import json
 import logging
 import os
 import re
 import shlex
+import shutil
 import tarfile
+import tempfile
 import threading
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
+from functools import partial
 from hashlib import sha256
 from ipaddress import ip_address
 from pathlib import Path
-from typing import Final, Protocol, Required, TypedDict, TypeGuard, Unpack, override
+from typing import (
+    BinaryIO,
+    Final,
+    Protocol,
+    Required,
+    TypedDict,
+    TypeGuard,
+    Unpack,
+    cast,
+    override,
+)
 
 from harbor.environments.base import BaseEnvironment, ExecResult
 from harbor.environments.capabilities import (
@@ -37,7 +49,7 @@ from kubernetes import client as k8s_client
 from kubernetes import config as k8s_config
 from kubernetes.config.incluster_config import SERVICE_TOKEN_FILENAME
 from kubernetes.config.kube_config import KUBE_CONFIG_DEFAULT_LOCATION, KubeConfigMerger
-from kubernetes.stream import stream
+from kubernetes.stream import ws_client
 
 from harbor_kubernetes.network_policy import (
     CILIUM_POLICY_GROUP,
@@ -67,8 +79,8 @@ from harbor_kubernetes.transport import (
     KubernetesExecStreamClosedError,
     collect_output,
     decode_output,
-    pack_directory,
     return_code,
+    write_directory_archive,
     write_stdin_frames,
 )
 
@@ -346,6 +358,45 @@ def egress_probe(target: str) -> str:
     )
 
 
+async def _finish_file_work(work: asyncio.Task[object]) -> None:
+    """Wait until a worker has finished using a file borrowed from its caller."""
+    # Cancellation cannot stop the thread. Keep the file open through further
+    # cancellations too, and leave any worker error with the original await.
+    while not work.done():
+        with contextlib.suppress(asyncio.CancelledError):
+            await asyncio.wait({work})
+    if not work.cancelled():
+        work.exception()
+
+
+async def _run_file_work(operation: Callable[[], None]) -> None:
+    work = asyncio.create_task(asyncio.to_thread(operation))
+    try:
+        await asyncio.shield(work)
+    except asyncio.CancelledError:
+        await _finish_file_work(work)
+        raise
+
+
+def _transfer_error(stderr: BinaryIO) -> str:
+    stderr.seek(0)
+    return decode_output(stderr.read()).strip()
+
+
+def _write_download(data: BinaryIO, target: Path) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    data.seek(0)
+    with target.open("wb") as destination:
+        shutil.copyfileobj(data, destination)
+
+
+def _extract_download(data: BinaryIO, target: Path) -> None:
+    target.mkdir(parents=True, exist_ok=True)
+    data.seek(0)
+    with tarfile.open(fileobj=data, mode="r") as archive:
+        archive.extractall(target, filter="data")
+
+
 def _start_close_thread(
     exec_stream: ExecStream,
     on_end: Callable[[BaseException | None], None] | None = None,
@@ -617,18 +668,26 @@ class KubernetesEnvironment(BaseEnvironment):
         def open_exec(
             pod: str, namespace: str, command: list[str], stdin: bool
         ) -> ExecStream:
-            api = k8s_client.CoreV1Api(k8s_client.ApiClient(configuration))
-            return stream(
-                api.connect_get_namespaced_pod_exec,
-                pod,
-                namespace,
-                command=command,
-                stderr=True,
-                stdin=stdin,
-                stdout=True,
-                tty=False,
-                binary=True,
-                _preload_content=False,
+            # The generated method rejects capture_all as a keyword. Configure
+            # the WebSocket request on this exec's own client instead.
+            exec_client = k8s_client.ApiClient(configuration)
+            exec_client.request = partial(
+                ws_client.websocket_call, configuration, binary=True, capture_all=False
+            )
+            api = k8s_client.CoreV1Api(exec_client)
+            return cast(
+                ws_client.WSClient,
+                api.connect_get_namespaced_pod_exec(
+                    pod,
+                    namespace,
+                    command=command,
+                    container=CONTAINER_NAME,
+                    stderr=True,
+                    stdin=stdin,
+                    stdout=True,
+                    tty=False,
+                    _preload_content=False,
+                ),
             )
 
         return KubernetesApis(
@@ -1138,7 +1197,9 @@ class KubernetesEnvironment(BaseEnvironment):
         self,
         argv: list[str],
         *,
-        stdin: bytes | None = None,
+        stdin: tuple[BinaryIO, int] | None = None,
+        stdout_sink: BinaryIO | None = None,
+        stderr_sink: BinaryIO | None = None,
         client_timeout_sec: float | None = None,
     ) -> tuple[int, bytes, bytes]:
         apis = await self._apis()
@@ -1161,16 +1222,37 @@ class KubernetesEnvironment(BaseEnvironment):
                     f"Pod {self.pod_name} no longer exists in {self.namespace}"
                 ) from error
             raise
+        file_work: asyncio.Task[object] | None = None
         try:
             if stdin is not None:
-                await asyncio.to_thread(write_stdin_frames, exec_stream, stdin)
-            collected = asyncio.to_thread(collect_output, exec_stream)
+                source, size = stdin
+                file_work = asyncio.create_task(
+                    asyncio.to_thread(write_stdin_frames, exec_stream, source, size)
+                )
+                await asyncio.shield(file_work)
+                file_work = None
+            collected = asyncio.to_thread(
+                collect_output,
+                exec_stream,
+                stdout_sink=stdout_sink,
+                stderr_sink=stderr_sink,
+                discard_stdout=stdin is not None,
+            )
+            output: Awaitable[tuple[bytes, bytes]] = collected
+            if stdout_sink is not None or stderr_sink is not None:
+                receiving = asyncio.create_task(collected)
+                file_work = receiving
+                output = asyncio.shield(receiving)
             if client_timeout_sec is None:
-                stdout, stderr = await collected
+                stdout, stderr = await output
             else:
-                stdout, stderr = await asyncio.wait_for(collected, client_timeout_sec)
+                stdout, stderr = await asyncio.wait_for(output, client_timeout_sec)
         finally:
-            await _close_on_own_thread(exec_stream)
+            try:
+                await _close_on_own_thread(exec_stream)
+            finally:
+                if file_work is not None:
+                    await _finish_file_work(file_work)
         return return_code(exec_stream), stdout, stderr
 
     def remote_command(
@@ -1244,19 +1326,35 @@ class KubernetesEnvironment(BaseEnvironment):
             stdout=decode_output(stdout), stderr=decode_output(stderr), return_code=code
         )
 
+    async def _upload(
+        self,
+        script: str,
+        source: Path,
+        target: str,
+        data: BinaryIO,
+        size: int,
+        *script_args: str,
+    ) -> None:
+        with tempfile.TemporaryFile() as stderr:
+            code, _, _ = await self._run(
+                ["sh", "-c", script, "sh", str(size), target, *script_args],
+                stdin=(data, size),
+                stderr_sink=stderr,
+            )
+            if code != 0:
+                raise RuntimeError(
+                    f"Upload of {source} to {self.pod_name}:{target} failed "
+                    + f"(exit {code}): {_transfer_error(stderr)}"
+                )
+
     @override
     async def upload_file(self, source_path: Path | str, target_path: str) -> None:
         source = Path(source_path)
-        data = source.read_bytes()
-        mode = f"{source.stat().st_mode & 0o7777:o}"
-        code, _, stderr = await self._run(
-            ["sh", "-c", UPLOAD_FILE_SCRIPT, "sh", str(len(data)), target_path, mode],
-            stdin=data,
-        )
-        if code != 0:
-            raise RuntimeError(
-                f"Upload of {source} to {self.pod_name}:{target_path} failed "
-                + f"(exit {code}): {decode_output(stderr).strip()}"
+        with source.open("rb") as data:
+            info = os.fstat(data.fileno())
+            mode = f"{info.st_mode & 0o7777:o}"
+            await self._upload(
+                UPLOAD_FILE_SCRIPT, source, target_path, data, info.st_size, mode
             )
 
     @override
@@ -1264,48 +1362,52 @@ class KubernetesEnvironment(BaseEnvironment):
         source = Path(source_dir)
         if not source.is_dir():
             raise FileNotFoundError(f"{source} is not a directory")
-        data = pack_directory(source)
-        code, _, stderr = await self._run(
-            ["sh", "-c", UPLOAD_DIR_SCRIPT, "sh", str(len(data)), target_dir],
-            stdin=data,
-        )
-        if code != 0:
-            raise RuntimeError(
-                f"Upload of {source} to {self.pod_name}:{target_dir} failed "
-                + f"(exit {code}): {decode_output(stderr).strip()}"
-            )
+        with tempfile.TemporaryFile() as data:
+            await _run_file_work(partial(write_directory_archive, source, data))
+            size = data.tell()
+            data.seek(0)
+            await self._upload(UPLOAD_DIR_SCRIPT, source, target_dir, data, size)
 
     @override
     async def download_file(self, source_path: str, target_path: Path | str) -> None:
-        code, stdout, stderr = await self._run(
-            ["sh", "-c", DOWNLOAD_FILE_SCRIPT, "sh", source_path]
-        )
-        if code == MISSING_PATH_EXIT:
-            raise FileNotFoundError(f"{self.pod_name}:{source_path} does not exist")
-        if code == DIRECTORY_PATH_EXIT:
-            raise IsADirectoryError(f"{self.pod_name}:{source_path} is a directory")
-        if code != 0:
-            raise RuntimeError(
-                f"Download of {self.pod_name}:{source_path} failed "
-                + f"(exit {code}): {decode_output(stderr).strip()}"
-            )
-        target = Path(target_path)
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_bytes(stdout)
+        with tempfile.TemporaryFile() as data:
+            with tempfile.TemporaryFile() as stderr:
+                code, _, _ = await self._run(
+                    ["sh", "-c", DOWNLOAD_FILE_SCRIPT, "sh", source_path],
+                    stdout_sink=data,
+                    stderr_sink=stderr,
+                )
+                if code == MISSING_PATH_EXIT:
+                    raise FileNotFoundError(
+                        f"{self.pod_name}:{source_path} does not exist"
+                    )
+                if code == DIRECTORY_PATH_EXIT:
+                    raise IsADirectoryError(
+                        f"{self.pod_name}:{source_path} is a directory"
+                    )
+                if code != 0:
+                    raise RuntimeError(
+                        f"Download of {self.pod_name}:{source_path} failed "
+                        + f"(exit {code}): {_transfer_error(stderr)}"
+                    )
+            await _run_file_work(partial(_write_download, data, Path(target_path)))
 
     @override
     async def download_dir(self, source_dir: str, target_dir: Path | str) -> None:
-        code, stdout, stderr = await self._run(
-            ["sh", "-c", DOWNLOAD_DIR_SCRIPT, "sh", source_dir]
-        )
-        if code == MISSING_PATH_EXIT:
-            raise FileNotFoundError(f"{self.pod_name}:{source_dir} is not a directory")
-        if code != 0:
-            raise RuntimeError(
-                f"Download of {self.pod_name}:{source_dir} failed "
-                + f"(exit {code}): {decode_output(stderr).strip()}"
-            )
-        target = Path(target_dir)
-        target.mkdir(parents=True, exist_ok=True)
-        with tarfile.open(fileobj=io.BytesIO(stdout), mode="r") as archive:
-            archive.extractall(target, filter="data")
+        with tempfile.TemporaryFile() as data:
+            with tempfile.TemporaryFile() as stderr:
+                code, _, _ = await self._run(
+                    ["sh", "-c", DOWNLOAD_DIR_SCRIPT, "sh", source_dir],
+                    stdout_sink=data,
+                    stderr_sink=stderr,
+                )
+                if code == MISSING_PATH_EXIT:
+                    raise FileNotFoundError(
+                        f"{self.pod_name}:{source_dir} is not a directory"
+                    )
+                if code != 0:
+                    raise RuntimeError(
+                        f"Download of {self.pod_name}:{source_dir} failed "
+                        + f"(exit {code}): {_transfer_error(stderr)}"
+                    )
+            await _run_file_work(partial(_extract_download, data, Path(target_dir)))
