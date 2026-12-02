@@ -216,7 +216,10 @@ async def _measure(method: str, root: Path, size: int) -> tuple[int, str]:
                 stop.set()
                 sampler.join()
         rss, high_water = _rss_kib()
-        growth = (max(rss, observed) if high_water is None else high_water) - baseline
+        # The starting sample is part of the interval. A later VmHWM read can
+        # report fewer pages than the starting VmRSS sample.
+        peak = max(baseline, rss, observed if high_water is None else high_water)
+        growth = peak - baseline
 
         assert opener.opened and stream.closed
         if method == "upload_file":
