@@ -53,10 +53,13 @@ line of stdout contains `(GNU coreutils)`. For `dd` only, a line starting with
 `dd (coreutils) ` also qualifies.
 The runner selects absolute paths before applying the task's working directory,
 user, or environment and uses those paths throughout the exec or probe.
-The DNS probe uses the same `timeout` executable to limit the connection attempt
-and the probe as a whole.
-The probe counts a timeout as closed only if the TCP connection attempt started
-but did not finish.
+The DNS probe uses the same `timeout` executable for both limits. The inner
+four-second limit covers the launcher and the TCP connection attempt. The outer
+limit covers the full probe.
+The probe reports `CLOSED` only if the attempt fails or is still running when
+the inner limit expires. A failed connection still counts if the launcher
+later times out. If the inner limit expires before the attempt starts, the
+probe reports an error.
 If no GNU executable qualifies, the command or DNS probe fails before it starts
 and reports the missing tool.
 
