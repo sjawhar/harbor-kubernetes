@@ -1445,6 +1445,9 @@ class KubernetesEnvironment(BaseEnvironment):
                 shlex.quote(f"{name}={value}") for name, value in env.items()
             )
             script = f"env {assignments} {script}"
+        # Keep GNU timeout waiting for the task shell, not a wrapper that
+        # could exit on SIGTERM before timeout sends SIGKILL to the group.
+        script = f"exec {script}"
         if cwd:
             script = f"cd {shlex.quote(cwd)} && {script}"
         script = _as_user_command(script, user, detached=False)

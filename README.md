@@ -32,6 +32,8 @@ connection and HTTP upgrade are time-bounded. Each complete WebSocket frame
 renews the read timeout, so output can take longer than one interval to arrive.
 An idle connection or an incomplete frame that takes too long still times out.
 A positive timeout of 120 seconds or less uses one attached exec.
+For a timed command that runs as root, GNU `timeout` waits for the task shell.
+This keeps the kill grace active if the task shell and its child ignore SIGTERM.
 
 Attached exec and the no-network DNS probe require GNU `timeout`. Detached
 exec also requires Bash, GNU `dd` with `iflag=count_bytes`, GNU `stat` with
