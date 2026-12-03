@@ -32,10 +32,14 @@ connection and HTTP upgrade are time-bounded. Each complete WebSocket frame
 renews the read timeout, so output can take longer than one interval to arrive.
 An idle connection or an incomplete frame that takes too long still times out.
 A positive timeout of 120 seconds or less uses one attached exec.
-For a timed command, its wrapper stays alive after SIGTERM while a process in
-the command's group is still running. GNU `timeout` can then send SIGKILL at
-the end of the grace period. If all processes end on SIGTERM, it returns `124`
-without waiting for the grace period to expire.
+
+For timed commands with process-group cleanup, the launcher reads a monotonic
+clock before it starts GNU `timeout`. The wrapper adds the timeout to that
+sample to get its deadline. SIGTERM before that deadline ends the wrapper by
+signal. At or after the deadline, SIGTERM makes the wrapper wait while a process
+in the command's group still runs. GNU `timeout` can then send SIGKILL at the end
+of the grace period. If all processes end on SIGTERM, GNU `timeout` returns
+`124` without waiting for the grace period.
 
 Attached exec, detached exec, and the no-network DNS probe require Bash and GNU
 `timeout`. Detached exec also requires GNU `dd` with `iflag=count_bytes`, GNU
@@ -52,14 +56,18 @@ user, or environment and uses those paths throughout the exec or probe.
 If no GNU executable qualifies, the command or DNS probe fails before it starts
 and reports the missing tool.
 
-For non-root commands, both exec modes use util-linux `su --session-command`
-and `/bin/bash`. This applies the image's PAM environment and limits without
-moving the command to a different process group. Numeric IDs need `getent`
-to look up the account name.
+Detached non-root commands use `su --session-command` and `/bin/bash`.
+Timed attached non-root commands use the same option if `su` supports it.
+This applies the image's PAM environment and limits without moving the command
+to a different process group. Numeric IDs need `getent` to look up the account name.
+
+If `su` lacks `--session-command`, attached exec uses `su -c` and does not
+guarantee cleanup of the task user's process group. Detached exec refuses the
+command before it starts.
 
 GNU `timeout` stays outside `su`, so the task user does not need access to
-the selected tool on the root `PATH`. The timeout wrapper reads Linux `/proc`
-for live group members after SIGTERM and uses `sleep` between checks.
+the selected tool on the root `PATH`. To wait for the group, the timeout wrapper
+reads Linux `/proc` for live members and uses `sleep` between checks.
 An ordinary exit, even an explicit `exit 124`, returns without waiting for any
 background processes and leaves them running.
 
@@ -252,6 +260,15 @@ HARBOR_E2E_IMAGE="$P1_AGENT_IMAGE" HARBOR_E2E_P1_TIMEOUT=1 \
   uv run --no-sync pytest -q -s --e2e-in-cluster \
   tests/e2e/test_detach_incluster.py::test_p1_agent_timeout_kills_term_ignoring_processes \
   tests/e2e/test_detach_incluster.py::test_p1_agent_task_user_timeout_and_normal_exit
+```
+
+To check the attached fallback on an image without `su --session-command`, run
+this separate pytest command in the same Job or in a control Job:
+
+```bash
+HARBOR_E2E_IMAGE=ubuntu:18.04 HARBOR_E2E_P1_TIMEOUT=0 \
+  uv run --no-sync pytest -q -s --e2e-in-cluster \
+  tests/e2e/test_detach_incluster.py::test_timed_attached_task_user_uses_legacy_su
 ```
 
 ## Development

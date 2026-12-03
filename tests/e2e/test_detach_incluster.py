@@ -469,6 +469,21 @@ async def test_detached_incluster_keeps_the_attached_nonroot_environment_and_lim
     )
 
 
+@pytest.mark.skipif(
+    os.environ.get("HARBOR_E2E_IMAGE") != "ubuntu:18.04",
+    reason="set HARBOR_E2E_IMAGE=ubuntu:18.04 to run the legacy su test",
+)
+async def test_timed_attached_task_user_uses_legacy_su(
+    harbor_runner_pod: tuple[KubernetesEnvironment, KubernetesApis],
+) -> None:
+    environment, apis = harbor_runner_pod
+    nobody_uid = _remote(apis, environment, "id -u nobody")
+    assert int(nobody_uid) > 0
+    result = await environment.exec("id -u", user="nobody", timeout_sec=5)
+    assert result.return_code == 0, result.stderr
+    assert result.stdout == nobody_uid
+
+
 _TERM_IGNORING_CHILD = r"""
 trap '' TERM
 printf '%s\n' "$$" > "$1.tmp"

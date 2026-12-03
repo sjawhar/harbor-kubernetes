@@ -55,6 +55,7 @@ from kubernetes.stream import ws_client
 from harbor_kubernetes._async_work import finish_task, run_file_work
 from harbor_kubernetes._coreutils import REQUIRE_GNU_TIMEOUT, timed_command
 from harbor_kubernetes._detached_exec import (
+    SU_SESSION_COMMAND_PROBE,
     ContainerIdentity,
     DetachedExec,
     DetachedTiming,
@@ -409,17 +410,14 @@ def _needs_user_switch(user: str | int | None) -> TypeGuard[str | int]:
     return user is not None and user not in ("root", 0)
 
 
-def _as_user_command(script: str, user: str | int | None, *, same_session: bool) -> str:
+def _su_prefix(user: str | int) -> str:
     if user == "":
         raise ValueError("an empty user names no account: `su ''` would be root")
     if isinstance(user, str) and user.startswith("-"):
         raise ValueError(
             f"user name {user!r} starts with '-': `su` may parse it as an option"
         )
-    if not _needs_user_switch(user):
-        return script
-    # Keep PAM without moving the command out of the group we can signal.
-    option = "--session-command" if same_session else "-c"
+    # Keep the account lookup inside the same shell that calls su.
     if isinstance(user, int):
         lookup = (
             f'account="$(getent passwd {user} | cut -d: -f1)" '
@@ -431,7 +429,14 @@ def _as_user_command(script: str, user: str | int | None, *, same_session: bool)
     else:
         lookup = ""
         account = shlex.quote(user)
-    return f"{lookup}su {account} -s /bin/bash {option} {shlex.quote(script)}"
+    return f"{lookup}su {account} -s /bin/bash"
+
+
+def _as_user_command(script: str, user: str | int | None, *, same_session: bool) -> str:
+    if not _needs_user_switch(user):
+        return script
+    option = "--session-command" if same_session else "-c"
+    return f"{_su_prefix(user)} {option} {shlex.quote(script)}"
 
 
 def _timed_out_result(timeout_sec: int | None) -> ExecResult:
@@ -1468,12 +1473,28 @@ class KubernetesEnvironment(BaseEnvironment):
             script = f"exec {script}"
         if cwd:
             script = f"cd {shlex.quote(cwd)} && {script}"
-        script = _as_user_command(script, user, same_session=bool(timeout_sec))
         if not timeout_sec:
-            return script
+            return _as_user_command(script, user, same_session=False)
+        launch = REQUIRE_GNU_TIMEOUT
+        script_word = shlex.quote(script)
+        if _needs_user_switch(user):
+            # Choose the launcher before starting the task. Legacy su -c can
+            # put the task in a different session, so keep its old timeout path.
+            # Pass the su prefix and quoted script without exporting variables.
+            su_prefix = shlex.quote(_su_prefix(user))
+            launch += (
+                SU_SESSION_COMMAND_PROBE
+                + f"set -- {su_prefix} {shlex.quote(script_word)}\n"
+                + "if ! su_supports_session_command; then\n"
+                + f'    "$gnu_timeout" -k {TIMEOUT_KILL_AFTER_SEC} {timeout_sec} '
+                + 'sh -c "$1 -c $2"\n'
+                + "    exit $?\n"
+                + "fi\n"
+            )
+            script_word = '"$1 --session-command $2"'
         # Leave the launch shell in place to report if GNU timeout ends by signal.
-        return REQUIRE_GNU_TIMEOUT + timed_command(
-            script, '"$gnu_timeout"', timeout_sec, replace_shell=False
+        return launch + timed_command(
+            script_word, '"$gnu_timeout"', timeout_sec, replace_shell=False
         )
 
     @override

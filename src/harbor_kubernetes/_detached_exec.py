@@ -104,8 +104,19 @@ case "${directory##*/}" in harbor-exec-*) ;; *) unsafe "$directory" ;; esac
 _REQUIRE_ROOT = _PATHS + 'require_state "$state_root"\n'
 _EXISTING_ROOT = _MISSING + "gnu_stat=$2\n" + _REQUIRE_ROOT
 
+SU_SESSION_COMMAND_PROBE: Final = r"""
+su_supports_session_command() {
+    # Exercise option parsing and exit through help, without opening a PAM session.
+    local help
+    help=$(LC_ALL=C su --session-command=: --help 2>/dev/null) || return 1
+    case "$help" in *--session-command*) return 0 ;; esac
+    return 1
+}
+"""
+
 _PROBE = (
     _MISSING
+    + SU_SESSION_COMMAND_PROBE
     + r"""
 cd -- "$1" || exit
 setsid -f --wait sh -c 'exit 23' >/dev/null 2>&1
@@ -125,12 +136,7 @@ if mv -T -- source target-dir 2>/dev/null; then
 fi
 mv -T -- source destination 2>/dev/null && [ -f destination ] || missing 'mv -T'
 if [ "$2" = yes ]; then
-    # Exercise option parsing and exit through help, without opening a PAM session.
-    help=$(LC_ALL=C su --session-command=: --help 2>/dev/null) || missing 'su --session-command'
-    case "$help" in
-        *--session-command*) ;;
-        *) missing 'su --session-command' ;;
-    esac
+    su_supports_session_command || missing 'su --session-command'
 fi
 """
 )
@@ -934,7 +940,7 @@ class DetachedExec:
                 if timeout_sec is not None:
                     # GNU timeout becomes the existing group leader.
                     script = timed_command(
-                        script,
+                        shlex.quote(script),
                         shlex.quote(tools.timeout),
                         timeout_sec,
                         replace_shell=True,

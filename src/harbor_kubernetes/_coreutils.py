@@ -126,14 +126,17 @@ exit "$status"
 
 
 def timed_command(
-    script: str, timeout_word: str, timeout_sec: int, *, replace_shell: bool
+    script_word: str, timeout_word: str, timeout_sec: int, *, replace_shell: bool
 ) -> str:
-    """Start the resolved GNU timeout from a pod clock sample taken before exec."""
+    """Start GNU timeout from a pod clock sample taken before exec.
+
+    The script and timeout words are shell expressions that each yield one argument.
+    """
     return (
         _UPTIME_CLOCK
         + "read_uptime || { printf '%s\\n' 'Cannot read /proc/uptime' >&2; exit 1; }\n"
         + ("exec " if replace_shell else "")
         + f"{timeout_word} -k {TIMEOUT_KILL_AFTER_SEC} {timeout_sec} "
-        + f'sh -c {_TIMEOUT_WRAPPER} sh {shlex.quote(script)} "$_harbor_cs" '
+        + f'sh -c {_TIMEOUT_WRAPPER} sh {script_word} "$_harbor_cs" '
         + f"{timeout_sec} {timeout_word}"
     )

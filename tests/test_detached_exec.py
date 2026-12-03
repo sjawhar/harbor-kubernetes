@@ -654,6 +654,50 @@ exec "$3" -c "$5"
         assert pod.stages == [_ATTACHED]
 
 
+async def test_timed_attached_task_user_uses_legacy_su(
+    detached: tuple[KubernetesEnvironment, _LocalPod],
+    coreutils: _CoreutilsOnPath,
+    tmp_path: Path,
+) -> None:
+    environment, pod = detached
+    pod.allow_attached = True
+    coreutils.install("timeout", banner=_UUTILS_BANNER)
+    coreutils.install("gnutimeout")
+    su_calls = tmp_path / "su-calls"
+    _test_executable(
+        coreutils.support / "su",
+        f"""#!/bin/sh
+printf '%s|%s\\n' "$1" "${{4-}}" >> {shlex.quote(str(su_calls))}
+case "$1:${{4-}}" in
+    --session-command*|*:--session-command)
+        printf '%s\\n' 'Usage: su [options] [user]' >&2
+        exit 2
+        ;;
+esac
+[ "$#" -eq 5 ] && [ "$2" = -s ] && [ "$3" = /bin/bash ] && [ "$4" = -c ] ||
+    exit 1
+exec "$3" -c "$5"
+""",
+    )
+
+    result = await environment.exec(
+        "printf 'legacy stdout\\n'; printf 'legacy stderr\\n' >&2",
+        user="task-user",
+        timeout_sec=5,
+    )
+    assert (result.stdout, result.stderr, result.return_code) == (
+        "legacy stdout\n",
+        "legacy stderr\n",
+        0,
+    )
+    assert su_calls.read_text(encoding="utf-8").splitlines() == [
+        "--session-command=:|",
+        "task-user|-c",
+    ]
+    assert pod.stages == [_ATTACHED]
+    assert coreutils.operations() == [(str(coreutils.bin / "gnutimeout"), "-k")]
+
+
 def _run_egress_probe(
     coreutils: _CoreutilsOnPath, marker: Path
 ) -> subprocess.CompletedProcess[str]:
