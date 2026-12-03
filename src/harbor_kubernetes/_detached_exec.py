@@ -32,6 +32,9 @@ from harbor_kubernetes.transport import (
 
 _PERMIT_LOST: Final = 46
 _STATE_MISSING: Final = 47
+_STAT_FAILED: Final = 48
+_GNU_PREFLIGHT_REJECTED: Final = 49
+_GNU_PREFLIGHT_REPLY: Final = "missing-gnu"
 _READ_BYTES: Final = 4 * 1024 * 1024
 _RUNTIME_ROOT: Final = "/run"
 _STATE_DIR_NAME: Final = "harbor-kubernetes"
@@ -42,7 +45,7 @@ PATH_ASSIGNMENTS: Final = (
     f"system_root=/\nruntime_root={_RUNTIME_ROOT}\ntrusted_uid=0\n"
 )
 _MISSING = r"""
-missing() { printf 'Detached exec requires %s in the task image\n' "$1" >&2; exit 1; }
+missing() { printf 'Detached exec requires %s in the task image\n' "$1" >&2; exit "${2:-1}"; }
 """
 
 # Only prepare can create the shared root. No stage follows a symlink or walks
@@ -50,6 +53,7 @@ missing() { printf 'Detached exec requires %s in the task image\n' "$1" >&2; exi
 _PATHS = (
     PATH_ASSIGNMENTS
     + f"permit_lost={_PERMIT_LOST}\nstate_missing={_STATE_MISSING}\n"
+    + f"stat_failed={_STAT_FAILED}\n"
     + f'state_root="$runtime_root/{_STATE_DIR_NAME}"\n'
     + r"""
 directory=$1
@@ -61,7 +65,7 @@ unsafe() { printf 'Unsafe detached exec state path: %s\n' "$1" >&2; exit 1; }
 
 ancestor() {
     [ ! -L "$1" ] && [ -d "$1" ] || unsafe "$1"
-    owner_mode=$("$gnu_stat" -c '%u %a' -- "$1" 2>/dev/null) || missing 'stat -c'
+    owner_mode=$("$gnu_stat" -c '%u %a' -- "$1" 2>/dev/null) || missing 'stat -c' "$stat_failed"
     mode=${owner_mode#* }
     case "$mode" in ''|*[!0-7]*) missing 'stat -c' ;; esac
     [ "${owner_mode%% *}" = "$trusted_uid" ] && [ "$((0$mode & 022))" -eq 0 ] || unsafe "$1"
@@ -135,10 +139,14 @@ fi
 _PREPARE = (
     _MISSING
     + RESOLVE_GNU_COREUTIL
-    + r"""
-gnu_timeout=$(resolve_gnu_coreutil timeout) || missing 'GNU coreutils (timeout)'
-gnu_dd=$(resolve_gnu_coreutil dd) || missing 'GNU coreutils (dd)'
-gnu_stat=$(resolve_gnu_coreutil stat) || missing 'GNU coreutils (stat)'
+    + f"""
+missing_gnu() {{
+    printf '%s\\n' '{_GNU_PREFLIGHT_REPLY}'
+    missing "GNU coreutils ($1)" {_GNU_PREFLIGHT_REJECTED}
+}}
+gnu_timeout=$(resolve_gnu_coreutil timeout) || missing_gnu timeout
+gnu_dd=$(resolve_gnu_coreutil dd) || missing_gnu dd
+gnu_stat=$(resolve_gnu_coreutil stat) || missing_gnu stat
 """
     + _PATHS
     + r"""
@@ -434,6 +442,14 @@ class _PermitLostError(RuntimeError):
     pass
 
 
+class _StatFailedError(RuntimeError):
+    pass
+
+
+class _GnuPreflightError(RuntimeError):
+    pass
+
+
 _ATTEMPT_ERRORS = (
     OSError,
     HTTPError,
@@ -575,6 +591,7 @@ class DetachedExec:
         stdout_sink: BinaryIO | None = None,
         stderr_sink: BinaryIO | None = None,
     ) -> _Response:
+        stderr_offset = stderr_sink.tell() if stderr_sink is not None else 0
         code, stdout, stderr = await self._run(
             ["sh", "-c", script, f"harbor-detach-{stage}", *args],
             stdout_sink=stdout_sink,
@@ -586,7 +603,23 @@ class DetachedExec:
                 f"Detached exec state directory disappeared: {self._directory}"
             )
         if code:
-            error = _PermitLostError if code == _PERMIT_LOST else RuntimeError
+            error: type[RuntimeError]
+            if code == _PERMIT_LOST:
+                error = _PermitLostError
+            elif code == _STAT_FAILED:
+                error = _StatFailedError
+                if stderr_sink is not None and not stderr:
+                    stderr_sink.seek(stderr_offset)
+                    stderr = stderr_sink.read()
+            elif (
+                code == _GNU_PREFLIGHT_REJECTED
+                and stage == "prepare"
+                and stdout == f"{_GNU_PREFLIGHT_REPLY}\n".encode()
+            ):
+                # A later helper can return the same status, but not this reply.
+                error = _GnuPreflightError
+            else:
+                error = RuntimeError
             raise error(
                 f"Detached exec {stage} failed (exit {code}): {decode_output(stderr).strip()}"
             )
@@ -611,7 +644,7 @@ class DetachedExec:
                 stdout_sink=stdout_sink,
                 stderr_sink=stderr_sink,
             )
-        except _StateMissingError:
+        except (_StateMissingError, _StatFailedError):
             # The exec can land on a new container after an earlier GET.
             await self._verify_identity(deadline)
             raise
@@ -647,9 +680,9 @@ class DetachedExec:
                 _GROUP,
                 script,
             )
-        except (_PermitLostError, _StateMissingError):
-            # A pod can change between the GET and the exec. Start still needs
-            # the permit in its actual receiver; refresh identity on rejection.
+        except (_PermitLostError, _StateMissingError, _StatFailedError):
+            # Refresh identity on receiver rejection: the pod can change
+            # between the GET and the exec.
             await self._verify_identity(deadline)
             raise
         except Exception as error:
@@ -881,6 +914,7 @@ class DetachedExec:
     ) -> ExecResult:
         start_attempted = False
         complete = False
+        prepare_rejected = False
         tools: _GnuTools | None = None
         loop = asyncio.get_running_loop()
         try:
@@ -921,11 +955,14 @@ class DetachedExec:
                 )
                 complete = True
                 return ExecResult(stdout=stdout, stderr=stderr, return_code=code)
+        except _GnuPreflightError:
+            prepare_rejected = True
+            raise
         except KubernetesPodGoneError:
             self._identity = None
             raise
         finally:
-            if self._identity is not None:
+            if self._identity is not None and not prepare_rejected:
                 await shield_and_finish(
                     self._cleanup(
                         cancel=start_attempted and not complete,

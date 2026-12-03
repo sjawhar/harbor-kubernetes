@@ -9,6 +9,7 @@ import pwd
 import stat
 import threading
 import time
+from collections.abc import Mapping
 from pathlib import Path
 from typing import override
 
@@ -718,6 +719,60 @@ async def test_a_no_network_policy_the_cni_never_enforces_fails_closed(
 
     with pytest.raises(RuntimeError, match="still not closed"):
         await environment.set_network_policy(_policy(NetworkMode.NO_NETWORK))
+
+
+async def test_egress_convergence_uses_remote_command_and_reports_its_launch_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class ShellProbeCluster(FakeCluster):
+        @override
+        def open_exec(
+            self, pod: str, namespace: str, command: list[str], stdin: bool
+        ) -> FakeExecStream:
+            if len(command) == 3 and "/dev/tcp/" in command[-1]:
+                # Run the real probe script, but never open a socket in this test.
+                assert "missing-egress-hook" in command[-1]
+                return FakeExecStream(command, None, attempt_timeout_sec=5)
+            return super().open_exec(pod, namespace, command, stdin)
+
+    environment = _environment(tmp_path, ShellProbeCluster(), workdir=tmp_path)
+    await environment.start(False)
+    build_command = environment.remote_command
+
+    def failing_hook(
+        command: str,
+        *,
+        cwd: str | None = None,
+        env: Mapping[str, str] | None = None,
+        user: str | int | None = None,
+        timeout_sec: int | None = None,
+    ) -> str:
+        assert user == "root"
+        return build_command(
+            'printf "probe hook: %s|%s\\n" "$PWD" "$PROBE_TOKEN" >&2; '
+            + "exec ./missing-egress-hook; "
+            + command,
+            cwd=cwd,
+            env=env,
+            user=user,
+            timeout_sec=timeout_sec,
+        )
+
+    monkeypatch.setattr(environment, "remote_command", failing_hook)
+    environment.POLICY_CONVERGE_TIMEOUT_SEC = 0.0
+    environment.default_user = "task-user"
+    monkeypatch.setattr(
+        environment, "_persistent_env", {"PROBE_TOKEN": "task environment"}
+    )
+    with pytest.raises(
+        RuntimeError, match=r"Egress probe .* failed \(exit 127\)"
+    ) as error:
+        await environment.set_network_policy(_policy(NetworkMode.NO_NETWORK))
+
+    diagnostic = str(error.value)
+    assert f"probe hook: {tmp_path}|task environment" in diagnostic
+    assert "missing-egress-hook" in diagnostic
+    assert "GNU coreutils" not in diagnostic
 
 
 def test_the_egress_probe_targets_an_explicit_cluster_dns_ip_not_the_pods_resolver() -> (

@@ -53,11 +53,7 @@ from kubernetes.config.kube_config import KUBE_CONFIG_DEFAULT_LOCATION, KubeConf
 from kubernetes.stream import ws_client
 
 from harbor_kubernetes._async_work import finish_task, run_file_work
-from harbor_kubernetes._coreutils import (
-    GNU_TIMEOUT_UNAVAILABLE,
-    MISSING_GNU_TIMEOUT,
-    REQUIRE_GNU_TIMEOUT,
-)
+from harbor_kubernetes._coreutils import REQUIRE_GNU_TIMEOUT
 from harbor_kubernetes._detached_exec import (
     ContainerIdentity,
     DetachedExec,
@@ -107,6 +103,8 @@ RUNNER_RESOLV_CONF: Final = Path("/etc/resolv.conf")
 K8S_NAME_MAX_LENGTH: Final = 63
 COMPOSE_FILE_NAME: Final = "docker-compose.yaml"
 _ATTACHED_TIMEOUT_MAX_SEC: Final = 120
+_EGRESS_CONNECT_FAILED: Final = 44
+_EGRESS_CONNECT_TIMEOUT_SEC: Final = 4
 POD_START_FAILURES: Final[frozenset[str]] = frozenset(
     {
         "ErrImagePull",
@@ -381,24 +379,30 @@ def _require_kube_context(kube_context: str, location: str) -> None:
         )
 
 
-def egress_probe(target: str, *, outer_timeout_sec: int | None = None) -> str:
-    """Return a command that reports whether TCP DNS egress remains reachable."""
+def _egress_connect_command(target: str) -> str:
     address = shlex.quote(f"/dev/tcp/{target}/{DNS_PORT}")
-    connect = shlex.quote(f"<{address}")
-    probe = (
-        "command -v bash >/dev/null 2>&1 || { echo NO_BASH; exit 0; }; "
-        + f'if "$gnu_timeout" 4 bash -c {connect} >/dev/null 2>&1; then echo OPEN; '
-        + f'else case "$?" in 126|127) {MISSING_GNU_TIMEOUT} ;; '
-        + "*) echo CLOSED ;; esac; fi"
+    return f"{{ : <{address}; }} 2>/dev/null || exit {_EGRESS_CONNECT_FAILED}"
+
+
+def _report_egress_probe(probe: str) -> str:
+    return (
+        f"if {probe} >/dev/null; then echo OPEN; "
+        + 'else status=$?; case "$status" in '
+        + f"{_EGRESS_CONNECT_FAILED}|{TIMEOUT_EXIT_CODE}) echo CLOSED ;; "
+        + '*) exit "$status" ;; esac; fi'
     )
-    if outer_timeout_sec is not None:
-        # Pass the same verified path to the inner timeout.
-        inner = shlex.quote("gnu_timeout=$1\n" + probe)
-        probe = (
-            f'"$gnu_timeout" -k {TIMEOUT_KILL_AFTER_SEC} {outer_timeout_sec} '
-            + f'sh -c {inner} sh "$gnu_timeout"'
+
+
+def egress_probe(target: str) -> str:
+    """Return a command that reports whether TCP DNS egress remains reachable."""
+    connect = shlex.quote(_egress_connect_command(target))
+    return (
+        REQUIRE_GNU_TIMEOUT
+        + "command -v bash >/dev/null 2>&1 || { echo NO_BASH; exit 0; }; "
+        + _report_egress_probe(
+            f'"$gnu_timeout" {_EGRESS_CONNECT_TIMEOUT_SEC} bash -c {connect}'
         )
-    return REQUIRE_GNU_TIMEOUT + probe
+    )
 
 
 def _needs_user_switch(user: str | int | None) -> TypeGuard[str | int]:
@@ -1267,20 +1271,35 @@ class KubernetesEnvironment(BaseEnvironment):
 
     async def _wait_for_egress_closed(self) -> None:
         probe_timeout_sec = 15
-        probe_command = egress_probe(
-            await self._dns_probe_target(), outer_timeout_sec=probe_timeout_sec
-        )
+        connect = _egress_connect_command(await self._dns_probe_target())
         deadline = time.monotonic() + self.POLICY_CONVERGE_TIMEOUT_SEC
         agreeing = 0
         observed = "(never probed)"
         while True:
+            probe = self.remote_command(
+                connect,
+                cwd=self.task_env_config.workdir,
+                env=self._merge_env(None),
+                user="root",
+            )
+            # Both timers use the root-selected path. The inner timer stays in
+            # the outer timer's process group, and the hook receives no tool path.
+            report = _report_egress_probe(
+                f'"$1" --foreground {_EGRESS_CONNECT_TIMEOUT_SEC} sh -c {shlex.quote(probe)}'
+            )
+            probe_command = (
+                REQUIRE_GNU_TIMEOUT
+                + f'exec "$gnu_timeout" -k {TIMEOUT_KILL_AFTER_SEC} {probe_timeout_sec} '
+                + f'sh -c {shlex.quote(report)} sh "$gnu_timeout"'
+            )
             result = await self._exec_attached(
                 probe_command, timeout_sec=probe_timeout_sec
             )
-            if result.return_code == GNU_TIMEOUT_UNAVAILABLE:
+            if result.return_code not in (0, TIMEOUT_EXIT_CODE):
+                detail = (result.stderr or "").strip() or (result.stdout or "").strip()
                 raise RuntimeError(
-                    f"Egress probe for pod {self.pod_name} failed: "
-                    + (result.stderr or "").strip()
+                    f"Egress probe for pod {self.pod_name} failed "
+                    + f"(exit {result.return_code}): {detail or '(no output)'}"
                 )
             observed = (result.stdout or "").strip() or (result.stderr or "").strip()
             agreeing = (
@@ -1445,9 +1464,10 @@ class KubernetesEnvironment(BaseEnvironment):
                 shlex.quote(f"{name}={value}") for name, value in env.items()
             )
             script = f"env {assignments} {script}"
-        # Keep GNU timeout waiting for the task shell, not a wrapper that
-        # could exit on SIGTERM before timeout sends SIGKILL to the group.
-        script = f"exec {script}"
+        if not _needs_user_switch(user) and (user is not None or timeout_sec):
+            # A timed root command must outlive the wrapper. Under su, keep
+            # the task-user shell so it can run its own BASH_ENV EXIT trap.
+            script = f"exec {script}"
         if cwd:
             script = f"cd {shlex.quote(cwd)} && {script}"
         script = _as_user_command(script, user, detached=False)
@@ -1480,7 +1500,10 @@ class KubernetesEnvironment(BaseEnvironment):
             return await self._exec_attached(script, timeout_sec=timeout_sec)
 
         deadline = self._exec_deadline(timeout_sec)
-        script = self.remote_command(command, cwd=cwd, env=env)
+        if timeout_sec is not None and not _needs_user_switch(user):
+            script = self.remote_command(command, cwd=cwd, env=env, user=0)
+        else:
+            script = self.remote_command(command, cwd=cwd, env=env)
         try:
             return await self._exec_detached(
                 _as_user_command(script, user, detached=True),

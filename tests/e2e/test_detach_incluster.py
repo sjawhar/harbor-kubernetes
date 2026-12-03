@@ -19,6 +19,7 @@ import asyncio
 import base64
 import json
 import os
+import re
 import shlex
 import time
 from collections.abc import Generator, Iterator
@@ -103,6 +104,13 @@ def _projected_subject() -> str:
 def harbor_runner_pod(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> Iterator[tuple[KubernetesEnvironment, KubernetesApis]]:
+    image = os.environ.get("HARBOR_E2E_IMAGE", "ubuntu:24.04")
+    if os.environ.get("HARBOR_E2E_P1_TIMEOUT") == "1" and not re.fullmatch(
+        r"[^@\s]+@sha256:[0-9a-f]{64}", image
+    ):
+        pytest.fail(
+            "Set HARBOR_E2E_IMAGE to the P1 agent's @sha256 digest (64 hex digits)."
+        )
     runner_namespace = (
         (_PROJECTED_ACCOUNT / "namespace").read_text(encoding="ascii").strip()
     )
@@ -112,7 +120,6 @@ def harbor_runner_pod(
         == f"system:serviceaccount:{runner_namespace}:{service_account}"
     )
     namespace = os.environ.get("HARBOR_E2E_NAMESPACE", runner_namespace)
-    image = os.environ.get("HARBOR_E2E_IMAGE", "ubuntu:24.04")
     environment_dir = tmp_path / "environment"
     owner = f"harbor-detach-e2e-{uuid4().hex}"
     environment_dir.mkdir()
@@ -471,9 +478,8 @@ exec sleep 600
 
 
 @pytest.mark.skipif(
-    os.environ.get("HARBOR_E2E_P1_TIMEOUT") != "1"
-    or "@sha256:" not in os.environ.get("HARBOR_E2E_IMAGE", ""),
-    reason="set HARBOR_E2E_P1_TIMEOUT=1 and HARBOR_E2E_IMAGE to the P1 agent digest",
+    os.environ.get("HARBOR_E2E_P1_TIMEOUT") != "1",
+    reason="set HARBOR_E2E_P1_TIMEOUT=1 to run the P1 agent timeout proof",
 )
 @pytest.mark.parametrize("timeout", [5, _LONG_SEC], ids=["attached", "detached"])
 async def test_p1_agent_timeout_kills_term_ignoring_processes(

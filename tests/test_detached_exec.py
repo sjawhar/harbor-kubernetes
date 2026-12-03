@@ -28,6 +28,7 @@ from kubernetes import client as k8s_client
 from websocket import WebSocketConnectionClosedException, WebSocketTimeoutException
 
 from harbor_kubernetes._detached_exec import (
+    _STAT_FAILED,  # pyright: ignore[reportPrivateUsage]
     _STATE_MISSING,  # pyright: ignore[reportPrivateUsage]
     PATH_ASSIGNMENTS,
     STATE_ROOT,
@@ -60,6 +61,7 @@ _LONG_SEC = 121
 _ATTEMPT_SEC = 1.0
 _CHILD_READY_SEC = 5
 _SHELL_WATCHDOG_SEC = 15
+_COREUTILS = ("timeout", "dd", "stat")
 
 
 def _host_gnu_path(tool: str) -> str:
@@ -69,9 +71,7 @@ def _host_gnu_path(tool: str) -> str:
 
 
 def _fixture_prepare_reply() -> bytes:
-    return b"".join(
-        os.fsencode(_host_gnu_path(tool)) + b"\0" for tool in ("timeout", "dd", "stat")
-    )
+    return b"".join(os.fsencode(_host_gnu_path(tool)) + b"\0" for tool in _COREUTILS)
 
 
 @final
@@ -124,6 +124,7 @@ class _LocalPod(FakeCluster):
         self.on_deferred: Callable[[], object] | None = None
         self.replace_after_prepare: str | None = None
         self.route_stage_to_replacement: str | None = None
+        self.replacement_has_stat = True
         self.replacement_exec_code: int | None = None
         self.replace_after_start: str | None = None
         self.identity_change: str | None = None
@@ -187,6 +188,8 @@ class _LocalPod(FakeCluster):
                     receiver = self.scratch / "replacement"
                     receiver.mkdir()
                     argv = self._local_exec_command(command, runtime_dir=receiver)
+                    if not self.replacement_has_stat:
+                        argv[5] = str(receiver / "missing-stat")
         else:
             stage = _ATTACHED
             argv = command
@@ -475,7 +478,6 @@ def _test_executable(path: Path, script: str) -> None:
     path.chmod(0o755)
 
 
-_COREUTILS = ("timeout", "dd", "stat")
 _GNU_BANNER = "{tool} (GNU coreutils) 9.7"
 _UUTILS_BANNER = "{tool} (uutils coreutils) 0.10.0"
 _BUSYBOX_BANNER = "BusyBox v1.36.1 multi-call binary."
@@ -489,13 +491,9 @@ class _CoreutilsOnPath:
         self.bin = tmp_path / "coreutils"
         self.support = tmp_path / "support"
         self.log = tmp_path / "coreutils.log"
-        self.real: dict[str, str] = {}
         self.bin.mkdir()
         self.support.mkdir()
-        for name in _COREUTILS:
-            executable = shutil.which(f"gnu{name}") or shutil.which(name)
-            assert executable is not None, f"tests require system {name}"
-            self.real[name] = os.path.abspath(executable)
+        self.real = {name: _host_gnu_path(name) for name in _COREUTILS}
         # Give the shell its other utilities without exposing any host GNU aliases.
         for name in (
             "bash",
@@ -689,6 +687,27 @@ def test_egress_probe_selects_gnu_timeout(
     assert coreutils.operations() == [(str(coreutils.bin / selected), "4")]
 
 
+def test_egress_probe_drains_version_output_without_accepting_a_failed_candidate(
+    coreutils: _CoreutilsOnPath, tmp_path: Path
+) -> None:
+    drained = tmp_path / "version-written"
+    _test_executable(
+        coreutils.bin / "timeout",
+        "#!/bin/sh\n"
+        + 'test "$1" = --version || exit 2\n'
+        + "printf '%s\\n%131072s\\n' 'timeout (GNU coreutils) 9.7' '' || exit\n"
+        + f": > {shlex.quote(str(drained))}\n"
+        + "exit 1\n",
+    )
+    coreutils.install("gnutimeout")
+
+    result = _run_egress_probe(coreutils, tmp_path / "connected")
+
+    assert drained.is_file()
+    assert (result.stdout, result.stderr, result.returncode) == ("OPEN\n", "", 0)
+    assert coreutils.operations() == [(str(coreutils.bin / "gnutimeout"), "4")]
+
+
 async def test_attached_exec_requires_gnu_timeout_before_start(
     detached: tuple[KubernetesEnvironment, _LocalPod],
     coreutils: _CoreutilsOnPath,
@@ -724,6 +743,7 @@ async def test_detached_exec_requires_gnu_tool_during_prepare(
         )
     assert not launched.exists()
     assert _PREPARE in pod.stages and _START not in pod.stages
+    assert _CLEANUP not in pod.stages
     assert all(path != str(coreutils.bin / tool) for path, _ in coreutils.operations())
 
 
@@ -1018,32 +1038,49 @@ async def test_detached_exec_does_not_launch_if_prepare_identity_changed(
     assert not marker.exists()
 
 
+@pytest.mark.parametrize(
+    "receiver_code",
+    [_STATE_MISSING, _STAT_FAILED],
+    ids=["missing-state", "missing-stat"],
+)
 async def test_detached_exec_refuses_start_routed_to_a_replacement_after_identity_get(
-    detached: tuple[KubernetesEnvironment, _LocalPod], tmp_path: Path
+    detached: tuple[KubernetesEnvironment, _LocalPod],
+    tmp_path: Path,
+    receiver_code: int,
 ) -> None:
     environment, pod = detached
     pod.route_stage_to_replacement = _START
+    pod.replacement_has_stat = receiver_code != _STAT_FAILED
     marker = tmp_path / "launched"
     with pytest.raises(KubernetesPodGoneError):
         await asyncio.wait_for(environment.exec(f"touch {shlex.quote(str(marker))}"), 5)
     assert pod.stages == [_PREPARE, _START]
-    assert pod.replacement_exec_code == _STATE_MISSING
+    assert pod.replacement_exec_code == receiver_code
     assert not marker.exists()
     assert not list((tmp_path / "replacement").iterdir())
 
 
+@pytest.mark.parametrize(
+    "receiver_code",
+    [_STATE_MISSING, _STAT_FAILED],
+    ids=["missing-state", "missing-stat"],
+)
 @pytest.mark.parametrize("stage", [_STATUS, _READ], ids=["status", "read"])
 async def test_detached_exec_rechecks_identity_when_an_exec_lands_on_missing_state(
-    detached: tuple[KubernetesEnvironment, _LocalPod], tmp_path: Path, stage: str
+    detached: tuple[KubernetesEnvironment, _LocalPod],
+    tmp_path: Path,
+    stage: str,
+    receiver_code: int,
 ) -> None:
     environment, pod = detached
     pod.route_stage_to_replacement = stage
+    pod.replacement_has_stat = receiver_code != _STAT_FAILED
     with pytest.raises(KubernetesPodGoneError) as failure:
         await asyncio.wait_for(environment.exec("printf out"), 5)
 
     assert environment.pod_name in str(failure.value)
     assert environment.namespace in str(failure.value)
-    assert pod.replacement_exec_code == _STATE_MISSING
+    assert pod.replacement_exec_code == receiver_code
     assert pod.stages[-1] == stage
     assert {_CANCEL, _SIGNAL, _CLEANUP}.isdisjoint(pod.stages)
     assert not list((tmp_path / "replacement").iterdir())

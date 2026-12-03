@@ -35,19 +35,20 @@ A positive timeout of 120 seconds or less uses one attached exec.
 For a timed command that runs as root, GNU `timeout` waits for the task shell.
 This keeps the kill grace active if the task shell and its child ignore SIGTERM.
 
-Attached exec and the no-network DNS probe require GNU `timeout`. Detached
-exec also requires Bash, GNU `dd` with `iflag=count_bytes`, GNU `stat` with
-`-c`, `mv` with `-T`, and util-linux `setsid --wait` and `flock -E/-w`.
+Attached exec, detached exec, and the no-network DNS probe require Bash and GNU
+`timeout`. Detached exec also requires GNU `dd` with `iflag=count_bytes`, GNU
+`stat` with `-c`, `mv` with `-T`, and util-linux `setsid --wait` and `flock -E/-w`.
 
 For `timeout`, `dd`, and `stat`, harbor-kubernetes first looks up the ordinary
 name on the root container's `PATH`, then tries `gnutimeout`, `gnudd`, or
 `gnustat` if the ordinary executable is absent or not GNU. An executable
 qualifies if `LC_ALL=C <executable> --version` exits successfully and the first
 line of stdout contains `(GNU coreutils)`. For `dd` only, a line starting with
-`dd (coreutils) ` also qualifies. The runner selects absolute paths before
-applying the task's working directory, user, or environment and uses those
-paths throughout the exec or probe. If no GNU executable qualifies, the
-command or DNS probe fails before it starts and reports the missing tool.
+`dd (coreutils) ` also qualifies.
+The runner selects absolute paths before applying the task's working directory,
+user, or environment and uses those paths throughout the exec or probe.
+If no GNU executable qualifies, the command or DNS probe fails before it starts
+and reports the missing tool.
 
 For non-root commands, both exec modes use util-linux `su` and `/bin/bash` with
 the image's PAM environment and limits. Detached non-root commands need
@@ -220,6 +221,8 @@ Set `HARBOR_E2E_SERVICE_ACCOUNT`, `HARBOR_E2E_NAMESPACE`, or `HARBOR_E2E_IMAGE`
 to override those defaults. Use an image that runs as root, meets the detached
 exec requirements above, and provides util-linux `su` with PAM and
 `--session-command` support and the `nobody` account.
+The cluster test helper also needs a command named `timeout` on `PATH`;
+production code can use `gnutimeout` instead.
 The Job must be able to reach the Kubernetes API, and the test pod must be able
 to schedule and pull its image. If placement requires the Job's settings, set
 `HARBOR_E2E_RUNNER_POD_NAME` with the Kubernetes downward API from `metadata.name`.

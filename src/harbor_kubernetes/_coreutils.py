@@ -8,9 +8,25 @@ resolve_gnu_coreutil() {
         candidate=$(command -v "$name") || continue
         case "$candidate" in /*) ;; *) candidate="${PWD%/}/$candidate" ;; esac
         [ -f "$candidate" ] && [ -x "$candidate" ] || continue
-        version=$(LC_ALL=C "$candidate" --version </dev/null 2>/dev/null) || continue
-        first_line=${version%%'
-'*}
+        version=$(
+            # Send the exit status on fd 3 before closing the pipe. The
+            # reader prints the banner only after it has drained stdout.
+            {
+                {
+                    LC_ALL=C "$candidate" --version </dev/null 2>/dev/null 3>&-
+                    printf '%s\n' "$?" >&3
+                } | {
+                    IFS= read -r first_line || :
+                    cat >/dev/null 2>/dev/null 3>&- ||
+                        while IFS= read -r discard; do :; done
+                    printf '%s\n' "$first_line"
+                }
+            } 3>&1
+        ) || continue
+        case "$version" in '0
+'*) ;; *) continue ;; esac
+        first_line=${version#*'
+'}
         case "$1:$first_line" in
             *'(GNU coreutils)'*|'dd:dd (coreutils) '*)
                 printf '%s\n' "$candidate"
@@ -22,12 +38,11 @@ resolve_gnu_coreutil() {
 }
 """
 
-GNU_TIMEOUT_UNAVAILABLE: Final = 127
-MISSING_GNU_TIMEOUT: Final = (
-    "printf '%s\\n' 'Task image requires GNU coreutils (timeout)' >&2; "
-    + f"exit {GNU_TIMEOUT_UNAVAILABLE}"
-)
 REQUIRE_GNU_TIMEOUT: Final = (
     RESOLVE_GNU_COREUTIL
-    + f"gnu_timeout=$(resolve_gnu_coreutil timeout) || {{ {MISSING_GNU_TIMEOUT}; }}\n"
+    + "unset gnu_timeout\n"
+    + "gnu_timeout=$(resolve_gnu_coreutil timeout) || {\n"
+    + "    printf '%s\\n' 'Task image requires GNU coreutils (timeout)' >&2\n"
+    + "    exit 127\n"
+    + "}\n"
 )
