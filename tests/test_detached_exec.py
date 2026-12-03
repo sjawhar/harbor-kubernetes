@@ -827,6 +827,25 @@ async def test_exec_prefers_gnu_defaults_and_preserves_the_result(
     }
 
 
+@pytest.mark.parametrize("timeout", [5, _LONG_SEC], ids=["attached", "detached"])
+async def test_exec_with_gnu_defaults_keeps_a_signalled_command_result(
+    detached: tuple[KubernetesEnvironment, _LocalPod],
+    coreutils: _CoreutilsOnPath,
+    timeout: int,
+) -> None:
+    # At 87650339 both paths returned the shell's report of the signal. A
+    # command killed by a signal before its timeout is not R3's exception.
+    environment, pod = detached
+    pod.allow_attached = True
+    coreutils.install_with_gnu_fallbacks(default_banner=_GNU_BANNER)
+    result = await environment.exec("printf before; kill -KILL $$", timeout_sec=timeout)
+    assert (result.stdout, result.stderr, result.return_code) == (
+        "before",
+        "Killed\n",
+        137,
+    )
+
+
 async def test_detached_exec_missing_start_mark_reports_supervisor_stderr(
     detached: tuple[KubernetesEnvironment, _LocalPod],
     tmp_path: Path,
