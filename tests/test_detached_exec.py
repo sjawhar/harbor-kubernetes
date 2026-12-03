@@ -643,13 +643,14 @@ exec "$3" -c "$5"
         assert {path for path, _ in later_calls} == {gnutimeout, gnudd, gnustat}
         assert {
             (gnutimeout, "-k"),
+            (gnutimeout, "--foreground"),
             (gnudd, "if=stdout"),
             (gnudd, "if=stderr"),
             (gnustat, "-c"),
         } <= later_calls
         _assert_read_and_cleanup(pod)
     else:
-        assert calls == [(gnutimeout, "-k")]
+        assert calls == [(gnutimeout, "-k"), (gnutimeout, "--foreground")]
         assert pod.stages == [_ATTACHED]
 
 
@@ -797,7 +798,8 @@ async def test_attached_exec_rejects_non_gnu_default_timeout(
     coreutils.install("gnutimeout")
     result = await environment.exec("printf ran", timeout_sec=5)
     assert (result.stdout, result.stderr, result.return_code) == ("ran", "", 0)
-    assert coreutils.operations() == [(str(coreutils.bin / "gnutimeout"), "-k")]
+    selected = str(coreutils.bin / "gnutimeout")
+    assert coreutils.operations() == [(selected, "-k"), (selected, "--foreground")]
 
 
 def test_egress_probe_rejects_non_gnu_prefixed_timeout(
@@ -846,6 +848,17 @@ async def test_exec_with_gnu_defaults_keeps_a_signalled_command_result(
         "Killed\n",
         137,
     )
+
+
+async def test_attached_exec_preserves_sigint_result(
+    detached: tuple[KubernetesEnvironment, _LocalPod],
+) -> None:
+    environment, pod = detached
+    pod.allow_attached = True
+    result = await environment.exec(
+        'printf before; kill -INT "$$"; printf survived', user=0, timeout_sec=5
+    )
+    assert (result.stdout, result.stderr, result.return_code) == ("before", "", 130)
 
 
 async def test_detached_exec_missing_start_mark_reports_supervisor_stderr(
@@ -1274,12 +1287,14 @@ async def test_gnu_timeout_kills_term_ignoring_root_shell_and_child(
     gnu_timeout = shlex.quote(coreutils.real["timeout"])
     fast_timeout = tmp_path / "fast-timeout"
     # Shorten only the command's timeout and grace, not prepare or the lease.
+    # Keep the GNU duration and the wrapper's elapsed window the same.
     _test_executable(
         fast_timeout,
         "#!/bin/sh\n"
         + 'if [ "$1" = -k ]; then\n'
         + "    shift 3\n"
-        + f'    exec {gnu_timeout} -k 0.5 1 "$@"\n'
+        + f"    exec {gnu_timeout} -k 0.5 1 "
+        + '"$1" "$2" "$3" "$4" "$5" "$6" 1 "$8"\n'
         + "fi\n"
         + f'exec {gnu_timeout} "$@"\n',
     )
@@ -1391,14 +1406,17 @@ def _command_start_time(path: Path) -> str:
 @pytest.fixture
 def short_command_timeout(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     # Exercise real GNU timers with a grace longer than the prompt-return bound.
+    # Pass the shortened duration to GNU timeout and to its wrapper.
     # Mimic su exiting on TERM before a task process that ignores TERM.
     timeout = shlex.quote(_host_gnu_path("timeout"))
+    duration = _SHORT_GNU_TIMEOUT_SEC
     _test_executable(
         tmp_path / "timeout",
         "#!/bin/sh\n"
         + 'if [ "$1" = -k ]; then\n'
         + "    shift 3\n"
-        + f'    exec {timeout} -k 2.5 {_SHORT_GNU_TIMEOUT_SEC} "$@"\n'
+        + f"    exec {timeout} -k 2.5 {duration} "
+        + f'"$1" "$2" "$3" "$4" "$5" "$6" {duration} "$8"\n'
         + "fi\n"
         + f'exec {timeout} "$@"\n',
     )

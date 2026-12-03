@@ -53,7 +53,7 @@ from kubernetes.config.kube_config import KUBE_CONFIG_DEFAULT_LOCATION, KubeConf
 from kubernetes.stream import ws_client
 
 from harbor_kubernetes._async_work import finish_task, run_file_work
-from harbor_kubernetes._coreutils import REQUIRE_GNU_TIMEOUT, wait_through_timeout
+from harbor_kubernetes._coreutils import REQUIRE_GNU_TIMEOUT, timed_command
 from harbor_kubernetes._detached_exec import (
     ContainerIdentity,
     DetachedExec,
@@ -1471,10 +1471,9 @@ class KubernetesEnvironment(BaseEnvironment):
         script = _as_user_command(script, user, same_session=bool(timeout_sec))
         if not timeout_sec:
             return script
-        return (
-            REQUIRE_GNU_TIMEOUT
-            + f'"$gnu_timeout" -k {TIMEOUT_KILL_AFTER_SEC} {timeout_sec} '
-            + f"sh -c {shlex.quote(wait_through_timeout(script))}"
+        # Leave the launch shell in place to report if GNU timeout ends by signal.
+        return REQUIRE_GNU_TIMEOUT + timed_command(
+            script, '"$gnu_timeout"', timeout_sec, replace_shell=False
         )
 
     @override

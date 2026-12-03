@@ -1,6 +1,9 @@
 """Resolve the pod's GNU tools before changing directory, user, or environment."""
 
+import shlex
 from typing import Final
+
+from harbor_kubernetes.transport import TIMEOUT_KILL_AFTER_SEC
 
 RESOLVE_GNU_COREUTIL: Final = r"""
 resolve_gnu_coreutil() {
@@ -48,12 +51,48 @@ REQUIRE_GNU_TIMEOUT: Final = (
 )
 
 
-def wait_through_timeout(script: str) -> str:
-    """Keep GNU timeout waiting for live members of its group after TERM."""
-    return (
-        "received_term=\ntrap 'received_term=1' TERM\n"
-        + script
-        + r"""
+# Linux exposes its monotonic boot-time clock in hundredths of a second.
+_UPTIME_CLOCK: Final = r"""
+to_centiseconds() {
+    local seconds fraction
+    seconds=${1%%.*}
+    fraction=${1#"$seconds"}
+    fraction=${fraction#.}00
+    fraction=${fraction%"${fraction#??}"}
+    _harbor_cs=$((seconds * 100 + 1$fraction - 100))
+}
+
+read_uptime() {
+    local uptime idle
+    IFS=' ' read -r uptime idle 2>/dev/null < /proc/uptime || return 1
+    to_centiseconds "$uptime"
+}
+"""
+
+_TIMEOUT_WRAPPER: Final = shlex.quote(
+    _UPTIME_CLOCK
+    + r"""
+to_centiseconds "$3"
+_harbor_deadline_cs=$(($2 + _harbor_cs))
+received_term=
+on_term() {
+    if read_uptime && [ "$_harbor_cs" -ge "$_harbor_deadline_cs" ]; then
+        received_term=1
+        trap ':' TERM
+    else
+        # An early group TERM must end this wrapper by signal, not by exit 143.
+        trap - TERM
+        kill -s TERM "$$"
+    fi
+}
+trap on_term TERM
+
+# Wait asynchronously so the TERM trap runs promptly. Preserve stdin, and use
+# GNU timeout to reset ignored INT and QUIT without starting a timer or group.
+{
+    exec "$4" --foreground 0 sh -c "$1" <&3 3<&- &
+} 3<&0
+wait "$!" 2>/dev/null
 status=$?
 [ -n "$received_term" ] || exit "$status"
 
@@ -83,4 +122,18 @@ if read_process_stat "/proc/$$/stat"; then
 fi
 exit "$status"
 """
+)
+
+
+def timed_command(
+    script: str, timeout_word: str, timeout_sec: int, *, replace_shell: bool
+) -> str:
+    """Start the resolved GNU timeout from a pod clock sample taken before exec."""
+    return (
+        _UPTIME_CLOCK
+        + "read_uptime || { printf '%s\\n' 'Cannot read /proc/uptime' >&2; exit 1; }\n"
+        + ("exec " if replace_shell else "")
+        + f"{timeout_word} -k {TIMEOUT_KILL_AFTER_SEC} {timeout_sec} "
+        + f'sh -c {_TIMEOUT_WRAPPER} sh {shlex.quote(script)} "$_harbor_cs" '
+        + f"{timeout_sec} {timeout_word}"
     )
