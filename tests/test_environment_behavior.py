@@ -7,6 +7,7 @@ import json
 import os
 import pwd
 import stat
+import subprocess
 import threading
 import time
 from collections.abc import Mapping
@@ -775,14 +776,32 @@ async def test_egress_convergence_uses_remote_command_and_reports_its_launch_fai
     assert "GNU coreutils" not in diagnostic
 
 
-def test_the_egress_probe_targets_an_explicit_cluster_dns_ip_not_the_pods_resolver() -> (
-    None
-):
-    from harbor_kubernetes.environment import egress_probe
+@pytest.mark.parametrize("user", [0, "root"])
+def test_remote_command_untimed_root_preserves_shell_signal_result(
+    tmp_path: Path, user: str | int
+) -> None:
+    environment = _environment(tmp_path, FakeCluster())
+    workdir = tmp_path / "task's workdir"
+    workdir.mkdir()
+    token = "task's environment"
+    script = environment.remote_command(
+        'printf "%s|%s\\n" "$PWD" "$PROBE_TOKEN"; '
+        + "printf 'task stderr\\n' >&2; "
+        + 'kill -KILL "$$"',
+        cwd=str(workdir),
+        env={"PROBE_TOKEN": token},
+        user=user,
+    )
 
-    probe = egress_probe("172.20.0.10")
-    assert "/dev/tcp/172.20.0.10/53" in probe
-    assert "/etc/resolv.conf" not in probe
+    result = subprocess.run(
+        ["dash", "-c", script], capture_output=True, check=False, text=True, timeout=5
+    )
+
+    assert (result.stdout, result.stderr, result.returncode) == (
+        f"{workdir}|{token}\n",
+        "task stderr\nKilled\n",
+        137,
+    )
 
 
 async def test_the_convergence_target_is_the_runners_non_loopback_nameserver(

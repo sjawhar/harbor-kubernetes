@@ -104,7 +104,6 @@ RUNNER_RESOLV_CONF: Final = Path("/etc/resolv.conf")
 K8S_NAME_MAX_LENGTH: Final = 63
 COMPOSE_FILE_NAME: Final = "docker-compose.yaml"
 _ATTACHED_TIMEOUT_MAX_SEC: Final = 120
-_EGRESS_CONNECT_FAILED: Final = 44
 _EGRESS_CONNECT_TIMEOUT_SEC: Final = 4
 POD_START_FAILURES: Final[frozenset[str]] = frozenset(
     {
@@ -378,32 +377,6 @@ def _require_kube_context(kube_context: str, location: str) -> None:
             + f"(read {', '.join(merger.paths)}). Name a context that it defines, "
             + "or set KUBECONFIG."
         )
-
-
-def _egress_connect_command(target: str) -> str:
-    address = shlex.quote(f"/dev/tcp/{target}/{DNS_PORT}")
-    return f"{{ : <{address}; }} 2>/dev/null || exit {_EGRESS_CONNECT_FAILED}"
-
-
-def _report_egress_probe(probe: str) -> str:
-    return (
-        f"if {probe} >/dev/null; then echo OPEN; "
-        + 'else status=$?; case "$status" in '
-        + f"{_EGRESS_CONNECT_FAILED}|{TIMEOUT_EXIT_CODE}) echo CLOSED ;; "
-        + '*) exit "$status" ;; esac; fi'
-    )
-
-
-def egress_probe(target: str) -> str:
-    """Return a command that reports whether TCP DNS egress remains reachable."""
-    connect = shlex.quote(_egress_connect_command(target))
-    return (
-        REQUIRE_GNU_TIMEOUT
-        + "command -v bash >/dev/null 2>&1 || { echo NO_BASH; exit 0; }; "
-        + _report_egress_probe(
-            f'"$gnu_timeout" {_EGRESS_CONNECT_TIMEOUT_SEC} bash -c {connect}'
-        )
-    )
 
 
 def _needs_user_switch(user: str | int | None) -> TypeGuard[str | int]:
@@ -1274,29 +1247,55 @@ class KubernetesEnvironment(BaseEnvironment):
             + "convergence probe; set cluster_dns_ip explicitly."
         )
 
+    def _egress_probe_command(self, target: str, timeout_sec: int) -> str:
+        address = shlex.quote(f"/dev/tcp/{target}/{DNS_PORT}")
+        probe = self.remote_command(
+            f"if {{ : <{address}; }} 2>/dev/null; then echo OPEN >&3; "
+            + "else echo CLOSED >&3; fi",
+            cwd=self.task_env_config.workdir,
+            env=self._merge_env(None),
+            user="root",
+        )
+        # Reserve 124 for GNU timeout, not a launcher that exits with that status.
+        attempt = f"""(
+{probe}
+)
+status=$?
+if [ "$status" -eq {TIMEOUT_EXIT_CODE} ]; then
+    echo 'Egress probe launcher exited {TIMEOUT_EXIT_CODE}' >&2
+    exit 125
+fi
+exit "$status"
+"""
+        # The inner timer must signal the whole group, including the hook's Bash.
+        # Use fd 3 for the connection result so launcher stdout cannot report CLOSED.
+        report = f"""\
+result=$(
+    "$1" -k {TIMEOUT_KILL_AFTER_SEC} {_EGRESS_CONNECT_TIMEOUT_SEC} \\
+        sh -c {shlex.quote(attempt)} 3>&1 >/dev/null
+)
+status=$?
+case "$status:$result" in
+    0:OPEN|0:CLOSED) echo "$result" ;;
+    0:*) echo 'Egress probe launcher did not report a connection result' >&2; exit 125 ;;
+    {TIMEOUT_EXIT_CODE}:*) echo CLOSED ;;
+    *) exit "$status" ;;
+esac
+"""
+        return (
+            REQUIRE_GNU_TIMEOUT
+            + f'exec "$gnu_timeout" -k {TIMEOUT_KILL_AFTER_SEC} {timeout_sec} '
+            + f'sh -c {shlex.quote(report)} sh "$gnu_timeout"'
+        )
+
     async def _wait_for_egress_closed(self) -> None:
         probe_timeout_sec = 15
-        connect = _egress_connect_command(await self._dns_probe_target())
+        target = await self._dns_probe_target()
         deadline = time.monotonic() + self.POLICY_CONVERGE_TIMEOUT_SEC
         agreeing = 0
         observed = "(never probed)"
         while True:
-            probe = self.remote_command(
-                connect,
-                cwd=self.task_env_config.workdir,
-                env=self._merge_env(None),
-                user="root",
-            )
-            # Both timers use the root-selected path. The inner timer stays in
-            # the outer timer's process group, and the hook receives no tool path.
-            report = _report_egress_probe(
-                f'"$1" --foreground {_EGRESS_CONNECT_TIMEOUT_SEC} sh -c {shlex.quote(probe)}'
-            )
-            probe_command = (
-                REQUIRE_GNU_TIMEOUT
-                + f'exec "$gnu_timeout" -k {TIMEOUT_KILL_AFTER_SEC} {probe_timeout_sec} '
-                + f'sh -c {shlex.quote(report)} sh "$gnu_timeout"'
-            )
+            probe_command = self._egress_probe_command(target, probe_timeout_sec)
             result = await self._exec_attached(
                 probe_command, timeout_sec=probe_timeout_sec
             )
@@ -1469,8 +1468,6 @@ class KubernetesEnvironment(BaseEnvironment):
                 shlex.quote(f"{name}={value}") for name, value in env.items()
             )
             script = f"env {assignments} {script}"
-        if user in ("root", 0) and not timeout_sec:
-            script = f"exec {script}"
         if cwd:
             script = f"cd {shlex.quote(cwd)} && {script}"
         if not timeout_sec:
