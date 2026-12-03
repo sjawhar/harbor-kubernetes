@@ -53,11 +53,15 @@ from kubernetes.config.kube_config import KUBE_CONFIG_DEFAULT_LOCATION, KubeConf
 from kubernetes.stream import ws_client
 
 from harbor_kubernetes._async_work import finish_task, run_file_work
+from harbor_kubernetes._coreutils import (
+    GNU_TIMEOUT_UNAVAILABLE,
+    MISSING_GNU_TIMEOUT,
+    REQUIRE_GNU_TIMEOUT,
+)
 from harbor_kubernetes._detached_exec import (
     ContainerIdentity,
     DetachedExec,
     DetachedTiming,
-    with_detached_timeout,
 )
 from harbor_kubernetes._kube_exec import bounded_websocket_call
 from harbor_kubernetes.network_policy import (
@@ -377,13 +381,24 @@ def _require_kube_context(kube_context: str, location: str) -> None:
         )
 
 
-def egress_probe(target: str) -> str:
+def egress_probe(target: str, *, outer_timeout_sec: int | None = None) -> str:
     """Return a command that reports whether TCP DNS egress remains reachable."""
-    return (
+    address = shlex.quote(f"/dev/tcp/{target}/{DNS_PORT}")
+    connect = shlex.quote(f"<{address}")
+    probe = (
         "command -v bash >/dev/null 2>&1 || { echo NO_BASH; exit 0; }; "
-        + f'if timeout 4 bash -c "</dev/tcp/{target}/{DNS_PORT}" >/dev/null 2>&1; '
-        + "then echo OPEN; else echo CLOSED; fi"
+        + f'if "$gnu_timeout" 4 bash -c {connect} >/dev/null 2>&1; then echo OPEN; '
+        + f'else case "$?" in 126|127) {MISSING_GNU_TIMEOUT} ;; '
+        + "*) echo CLOSED ;; esac; fi"
     )
+    if outer_timeout_sec is not None:
+        # Pass the same verified path to the inner timeout.
+        inner = shlex.quote("gnu_timeout=$1\n" + probe)
+        probe = (
+            f'"$gnu_timeout" -k {TIMEOUT_KILL_AFTER_SEC} {outer_timeout_sec} '
+            + f'sh -c {inner} sh "$gnu_timeout"'
+        )
+    return REQUIRE_GNU_TIMEOUT + probe
 
 
 def _needs_user_switch(user: str | int | None) -> TypeGuard[str | int]:
@@ -1251,14 +1266,26 @@ class KubernetesEnvironment(BaseEnvironment):
         )
 
     async def _wait_for_egress_closed(self) -> None:
-        probe_command = egress_probe(await self._dns_probe_target())
+        probe_timeout_sec = 15
+        probe_command = egress_probe(
+            await self._dns_probe_target(), outer_timeout_sec=probe_timeout_sec
+        )
         deadline = time.monotonic() + self.POLICY_CONVERGE_TIMEOUT_SEC
         agreeing = 0
         observed = "(never probed)"
         while True:
-            result = await self.exec(probe_command, user="root", timeout_sec=15)
+            result = await self._exec_attached(
+                probe_command, timeout_sec=probe_timeout_sec
+            )
+            if result.return_code == GNU_TIMEOUT_UNAVAILABLE:
+                raise RuntimeError(
+                    f"Egress probe for pod {self.pod_name} failed: "
+                    + (result.stderr or "").strip()
+                )
             observed = (result.stdout or "").strip() or (result.stderr or "").strip()
-            agreeing = agreeing + 1 if observed == "CLOSED" else 0
+            agreeing = (
+                agreeing + 1 if result.return_code == 0 and observed == "CLOSED" else 0
+            )
             if agreeing >= 2:
                 return
             if time.monotonic() >= deadline:
@@ -1350,8 +1377,33 @@ class KubernetesEnvironment(BaseEnvironment):
             )
         return uid, container_id
 
+    def _exec_deadline(self, timeout_sec: int | None) -> asyncio.Timeout:
+        return asyncio.timeout(
+            None
+            if timeout_sec is None
+            else timeout_sec + TIMEOUT_KILL_AFTER_SEC + self.EXEC_CLIENT_SLACK_SEC
+        )
+
+    async def _exec_attached(self, script: str, *, timeout_sec: int) -> ExecResult:
+        deadline = self._exec_deadline(timeout_sec)
+        try:
+            async with deadline:
+                code, stdout, stderr = await self._run(["sh", "-c", script])
+        except TimeoutError:
+            if not deadline.expired():
+                raise
+            return _timed_out_result(timeout_sec)
+        return ExecResult(
+            stdout=decode_output(stdout), stderr=decode_output(stderr), return_code=code
+        )
+
     async def _exec_detached(
-        self, script: str, *, needs_su: bool, deadline: asyncio.Timeout
+        self,
+        script: str,
+        *,
+        needs_su: bool,
+        deadline: asyncio.Timeout,
+        timeout_sec: int | None,
     ) -> ExecResult:
         if (await self._apis()).open_exec_bounded is None:
             raise RuntimeError(
@@ -1373,7 +1425,9 @@ class KubernetesEnvironment(BaseEnvironment):
             timing,
             pod_label=f"{self.pod_name} in {self.namespace}",
         )
-        return await detached.run(script, needs_su=needs_su, deadline=deadline)
+        return await detached.run(
+            script, needs_su=needs_su, deadline=deadline, timeout_sec=timeout_sec
+        )
 
     def remote_command(
         self,
@@ -1396,7 +1450,8 @@ class KubernetesEnvironment(BaseEnvironment):
         script = _as_user_command(script, user, detached=False)
         if timeout_sec:
             script = (
-                f"timeout -k {TIMEOUT_KILL_AFTER_SEC} {timeout_sec} "
+                REQUIRE_GNU_TIMEOUT
+                + f'"$gnu_timeout" -k {TIMEOUT_KILL_AFTER_SEC} {timeout_sec} '
                 + f"sh -c {shlex.quote(script)}"
             )
         return script
@@ -1415,34 +1470,25 @@ class KubernetesEnvironment(BaseEnvironment):
         env = self._merge_env(env)
         user = self._resolve_user(user)
         timeout_sec = timeout_sec or None
-        client_timeout = (
-            None
-            if timeout_sec is None
-            else timeout_sec + TIMEOUT_KILL_AFTER_SEC + self.EXEC_CLIENT_SLACK_SEC
-        )
-        deadline = asyncio.timeout(client_timeout)
-        try:
-            if timeout_sec is None or timeout_sec > _ATTACHED_TIMEOUT_MAX_SEC:
-                script = self.remote_command(command, cwd=cwd, env=env)
-                return await self._exec_detached(
-                    with_detached_timeout(
-                        _as_user_command(script, user, detached=True), timeout_sec
-                    ),
-                    needs_su=_needs_user_switch(user),
-                    deadline=deadline,
-                )
+        if timeout_sec is not None and timeout_sec <= _ATTACHED_TIMEOUT_MAX_SEC:
             script = self.remote_command(
                 command, cwd=cwd, env=env, user=user, timeout_sec=timeout_sec
             )
-            async with deadline:
-                code, stdout, stderr = await self._run(["sh", "-c", script])
+            return await self._exec_attached(script, timeout_sec=timeout_sec)
+
+        deadline = self._exec_deadline(timeout_sec)
+        script = self.remote_command(command, cwd=cwd, env=env)
+        try:
+            return await self._exec_detached(
+                _as_user_command(script, user, detached=True),
+                needs_su=_needs_user_switch(user),
+                deadline=deadline,
+                timeout_sec=timeout_sec,
+            )
         except TimeoutError:
             if not deadline.expired():
                 raise
             return _timed_out_result(timeout_sec)
-        return ExecResult(
-            stdout=decode_output(stdout), stderr=decode_output(stderr), return_code=code
-        )
 
     async def _upload(
         self,

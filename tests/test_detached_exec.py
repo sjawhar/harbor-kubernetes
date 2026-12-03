@@ -62,6 +62,18 @@ _CHILD_READY_SEC = 5
 _SHELL_WATCHDOG_SEC = 15
 
 
+def _host_gnu_path(tool: str) -> str:
+    path = shutil.which(f"gnu{tool}") or shutil.which(tool)
+    assert path is not None, f"tests require system {tool}"
+    return os.path.abspath(path)
+
+
+def _fixture_prepare_reply() -> bytes:
+    return b"".join(
+        os.fsencode(_host_gnu_path(tool)) + b"\0" for tool in ("timeout", "dd", "stat")
+    )
+
+
 @final
 class _ShellStream(FakeExecStream):
     def __init__(
@@ -842,7 +854,16 @@ async def test_detached_exec_reports_missing_capabilities_during_prepare(
     user: str | None,
 ) -> None:
     environment, pod = detached
-    _test_executable(tmp_path / tool, "#!/bin/sh\nexit 2\n")
+    version = {"dd": "dd (coreutils) 9.7", "stat": "stat (GNU coreutils) 9.7"}.get(tool)
+    script = "#!/bin/sh\n"
+    if version is not None:
+        script += (
+            'if [ "$1" = --version ]; then\n'
+            + f"    printf '%s\\n' {shlex.quote(version)}\n"
+            + "    exit 0\n"
+            + "fi\n"
+        )
+    _test_executable(tmp_path / tool, script + "exit 2\n")
     monkeypatch.setenv("PATH", f"{tmp_path}{os.pathsep}{os.environ['PATH']}")
     marker = tmp_path / "launched"
     with pytest.raises(RuntimeError, match=f"requires {capability}"):
@@ -1327,7 +1348,11 @@ async def test_detached_exec_client_deadline_kills_group_and_cleans_up(
     run_detached = environment._exec_detached  # pyright: ignore[reportPrivateUsage]
 
     async def run_with_controlled_deadline(
-        script: str, *, needs_su: bool, deadline: asyncio.Timeout
+        script: str,
+        *,
+        needs_su: bool,
+        deadline: asyncio.Timeout,
+        timeout_sec: int | None,
     ) -> ExecResult:
         def expire_deadline() -> None:
             loop.call_soon_threadsafe(deadline.reschedule, loop.time())
@@ -1337,7 +1362,9 @@ async def test_detached_exec_client_deadline_kills_group_and_cleans_up(
             pod.on_running = expire_deadline
 
         pod.on_running = after_first_running_status
-        return await run_detached(script, needs_su=needs_su, deadline=deadline)
+        return await run_detached(
+            script, needs_su=needs_su, deadline=deadline, timeout_sec=timeout_sec
+        )
 
     monkeypatch.setattr(environment, "_exec_detached", run_with_controlled_deadline)
     result = await asyncio.wait_for(
@@ -1391,6 +1418,7 @@ class _InertCancelTransport:
     def __init__(self, scratch: Path) -> None:
         self.runtime = scratch / "run"
         self.runtime.mkdir()
+        self.runtime.chmod(0o755)
         self.proc = scratch / "proc"
         self.proc.mkdir()
         self.audit = scratch / "signals"
@@ -1470,7 +1498,9 @@ class _InertCancelTransport:
         assert 0 < attempt_timeout_sec <= self.timing.attempt_sec
         assert stdout_sink is None and stderr_sink is None
         _, _, script, stage, *args = argv
-        if stage in {_PREPARE, _START}:
+        if stage == _PREPARE:
+            return 0, _fixture_prepare_reply(), b""
+        if stage == _START:
             return 0, b"", b""
         if stage == _STATUS:
             if not self._published:
@@ -1643,8 +1673,10 @@ async def test_detached_exec_retains_state_when_start_mark_is_unconfirmed(
         nonlocal fail_once
         assert 0 < attempt_timeout_sec <= transport.timing.attempt_sec
         assert stdout_sink is None and stderr_sink is None
-        _, _, script, stage, *_ = argv
-        if stage in {_PREPARE, _START}:
+        _, _, script, stage, *args = argv
+        if stage == _PREPARE:
+            return 0, _fixture_prepare_reply(), b""
+        if stage == _START:
             return 0, b"", b""
         if stage == _STATUS:
             raise original_error
@@ -1668,6 +1700,7 @@ async def test_detached_exec_retains_state_when_start_mark_is_unconfirmed(
                     _remap_detached_path_assignments(script, transport.runtime),
                     stage,
                     str(directory),
+                    *args[1:],
                 ],
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
@@ -1770,8 +1803,7 @@ async def test_detached_exec_matches_attached_cwd_env_user_and_remote_timeout(
 ) -> None:
     environment, pod = detached
     pod.allow_attached = True
-    timeout = shutil.which("timeout")
-    assert timeout is not None
+    timeout = _host_gnu_path("timeout")
     # Use real GNU timeout on both paths, changing only the detached duration
     # passed to it, so a regression need not take two minutes to observe.
     _test_executable(

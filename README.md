@@ -33,12 +33,24 @@ renews the read timeout, so output can take longer than one interval to arrive.
 An idle connection or an incomplete frame that takes too long still times out.
 A positive timeout of 120 seconds or less uses one attached exec.
 
-Detached exec needs Bash, GNU coreutils (`dd iflag=count_bytes`, `mv -T`, and
-`stat -c`), and util-linux `setsid --wait` and `flock -E/-w`. For non-root
-commands, both modes use util-linux `su` and `/bin/bash` with the image's PAM
-environment and limits. Detached non-root commands need `su --session-command`
-to stay in the command's process group. Numeric IDs need `getent` to look up
-the account name.
+Attached exec and the no-network DNS probe require GNU `timeout`. Detached
+exec also requires Bash, GNU `dd` with `iflag=count_bytes`, GNU `stat` with
+`-c`, `mv` with `-T`, and util-linux `setsid --wait` and `flock -E/-w`.
+
+For `timeout`, `dd`, and `stat`, harbor-kubernetes first looks up the ordinary
+name on the root container's `PATH`, then tries `gnutimeout`, `gnudd`, or
+`gnustat` if the ordinary executable is absent or not GNU. An executable
+qualifies if `LC_ALL=C <executable> --version` exits successfully and the first
+line of stdout contains `(GNU coreutils)`. For `dd` only, a line starting with
+`dd (coreutils) ` also qualifies. The runner selects absolute paths before
+applying the task's working directory, user, or environment and uses those
+paths throughout the exec or probe. If no GNU executable qualifies, the
+command or DNS probe fails before it starts and reports the missing tool.
+
+For non-root commands, both exec modes use util-linux `su` and `/bin/bash` with
+the image's PAM environment and limits. Detached non-root commands need
+`su --session-command` to stay in the command's process group. Numeric IDs need
+`getent` to look up the account name.
 
 Detached commands store their state under `/run/harbor-kubernetes` in the main
 container. The image must provide `/run`. The directory must be writable by root
@@ -203,9 +215,9 @@ Job. The Job must use the `harbor-runner` ServiceAccount by default. Its account
 needs permission to create, get, and delete pods and open pod exec streams.
 The fixture uses the Job's namespace and `ubuntu:24.04` by default.
 Set `HARBOR_E2E_SERVICE_ACCOUNT`, `HARBOR_E2E_NAMESPACE`, or `HARBOR_E2E_IMAGE`
-to override those defaults. Use an image that runs as root and provides Bash,
-GNU coreutils, `setsid`, `flock`, util-linux `su` with PAM and `--session-command`
-support, and the `nobody` account.
+to override those defaults. Use an image that runs as root, meets the detached
+exec requirements above, and provides util-linux `su` with PAM and
+`--session-command` support and the `nobody` account.
 The Job must be able to reach the Kubernetes API, and the test pod must be able
 to schedule and pull its image. If placement requires the Job's settings, set
 `HARBOR_E2E_RUNNER_POD_NAME` with the Kubernetes downward API from `metadata.name`.
@@ -215,6 +227,16 @@ It does not need an admin kubeconfig or Cilium.
 ```bash
 uv sync --group dev
 uv run --no-sync pytest -q --e2e-in-cluster tests/e2e/test_detach_incluster.py
+```
+
+To check that both timeout modes kill processes that ignore SIGTERM, set
+`P1_AGENT_IMAGE` to the published P1 agent image reference by digest. In the
+same Job, run:
+
+```bash
+HARBOR_E2E_IMAGE="$P1_AGENT_IMAGE" HARBOR_E2E_P1_TIMEOUT=1 \
+  uv run --no-sync pytest -q --e2e-in-cluster \
+  tests/e2e/test_detach_incluster.py::test_p1_agent_timeout_kills_term_ignoring_processes
 ```
 
 ## Development
