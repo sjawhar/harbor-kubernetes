@@ -22,7 +22,11 @@ from websocket import (
 )
 
 from harbor_kubernetes._async_work import run_file_work, shield_and_finish
-from harbor_kubernetes._coreutils import RESOLVE_GNU_COREUTIL, timed_command
+from harbor_kubernetes._coreutils import (
+    PROC_STAT_READER,
+    RESOLVE_GNU_COREUTIL,
+    timed_command,
+)
 from harbor_kubernetes.transport import (
     KubernetesExecStreamClosedError,
     KubernetesPodGoneError,
@@ -236,14 +240,15 @@ code=$?
 } > status.tmp && mv -T -- status.tmp status
 """
 
-# The command may change the leader's executable name. Read the fields after
-# the final ') ' in /proc/PID/stat and require the original session and group.
-_GROUP_IDENTITY = r"""
+# The leader may change its executable name; its session and group must match.
+_GROUP_IDENTITY = (
+    PROC_STAT_READER
+    + r"""
 valid_pgid() { case "$1" in ''|0*|1|*[!0-9]*) return 1 ;; esac; }
 group_member_start_time() {
-    local pid="$1" pgid="$2" line
-    IFS= read -r line 2>/dev/null < "/proc/$pid/stat" || return 1
-    set -- ${line##*) }
+    local pid="$1" pgid="$2"
+    read_process_stat "/proc/$pid/stat" || return 1
+    set -- $proc_stat_fields
     [ "$3" = "$pgid" ] && [ "$4" = "$pgid" ] || return 1
     case "${20}" in ''|*[!0-9]*) return 1 ;; esac
     member_start_time=${20}
@@ -256,6 +261,7 @@ leader_matches() {
     group_member_start_time "$1" "$1" && [ "$member_start_time" = "$2" ]
 }
 """
+)
 
 _GROUP = (
     _GROUP_IDENTITY

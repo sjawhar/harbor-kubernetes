@@ -1921,12 +1921,13 @@ class _InertCancelTransport:
         max_backoff_sec=0.01,
     )
 
-    def __init__(self, scratch: Path) -> None:
+    def __init__(self, scratch: Path, *, multiline_name: bool = False) -> None:
         self.runtime = scratch / "run"
         self.runtime.mkdir()
         self.runtime.chmod(0o755)
         self.proc = scratch / "proc"
         self.proc.mkdir()
+        self.process_name = "fake\n) task" if multiline_name else "fake ) task"
         self.audit = scratch / "signals"
         self.bash_env = scratch / "capture-signals.sh"
         self.bash_env.write_text(
@@ -1970,7 +1971,7 @@ class _InertCancelTransport:
             entry.mkdir()
             fields = " ".join(["S", "1", group, session, *["0"] * 15, start_time])
             (entry / "stat").write_text(
-                f"{pid} (fake ) task) {fields}\n", encoding="ascii"
+                f"{pid} ({self.process_name}) {fields}\n", encoding="ascii"
             )
         self.audit.write_bytes(b"")
         # Redirect reads to proc fixtures. The kill override records instead of signalling.
@@ -2112,10 +2113,13 @@ async def test_detached_exec_retries_term_after_transient_delivery_failure(
 
 @pytest.mark.parametrize("interrupt", ["cancel", "deadline"])
 @pytest.mark.parametrize("lose_reply", [False, True], ids=["reply", "lost-reply"])
+@pytest.mark.parametrize(
+    "multiline_name", [False, True], ids=["single-line", "multiline"]
+)
 async def test_detached_exec_kills_recorded_member_after_leader_exits(
-    interrupt: str, lose_reply: bool, tmp_path: Path
+    interrupt: str, lose_reply: bool, multiline_name: bool, tmp_path: Path
 ) -> None:
-    transport = _InertCancelTransport(tmp_path)
+    transport = _InertCancelTransport(tmp_path, multiline_name=multiline_name)
     transport.lose_term_reply_once = lose_reply
 
     def leader_exits() -> None:

@@ -11,25 +11,9 @@ resolve_gnu_coreutil() {
         candidate=$(command -v "$name") || continue
         case "$candidate" in /*) ;; *) candidate="${PWD%/}/$candidate" ;; esac
         [ -f "$candidate" ] && [ -x "$candidate" ] || continue
-        version=$(
-            # Send the exit status on fd 3 before closing the pipe. The
-            # reader prints the banner only after it has drained stdout.
-            {
-                {
-                    LC_ALL=C "$candidate" --version </dev/null 2>/dev/null 3>&-
-                    printf '%s\n' "$?" >&3
-                } | {
-                    IFS= read -r first_line || :
-                    cat >/dev/null 2>/dev/null 3>&- ||
-                        while IFS= read -r discard; do :; done
-                    printf '%s\n' "$first_line"
-                }
-            } 3>&1
-        ) || continue
-        case "$version" in '0
-'*) ;; *) continue ;; esac
-        first_line=${version#*'
-'}
+        { version=$(LC_ALL=C "$candidate" --version </dev/null); } 2>/dev/null || continue
+        first_line=${version%%'
+'*}
         case "$1:$first_line" in
             *'(GNU coreutils)'*|'dd:dd (coreutils) '*)
                 printf '%s\n' "$candidate"
@@ -69,8 +53,20 @@ read_uptime() {
 }
 """
 
+PROC_STAT_READER: Final = r"""
+read_process_stat() {
+    local line last_line=
+    # The name can contain newlines and ') '; the fields follow the last ') '.
+    while IFS= read -r line; do last_line=$line; done 2>/dev/null < "$1"
+    proc_stat_fields=${last_line##*) }
+    [ -n "$proc_stat_fields" ]
+}
+"""
+
+
 _TIMEOUT_WRAPPER: Final = shlex.quote(
     _UPTIME_CLOCK
+    + PROC_STAT_READER
     + r"""
 to_centiseconds "$3"
 _harbor_deadline_cs=$(($2 + _harbor_cs))
@@ -96,12 +92,6 @@ wait "$!" 2>/dev/null
 status=$?
 [ -n "$received_term" ] || exit "$status"
 
-read_process_stat() {
-    stat_line=
-    # A process name may contain newlines; the fields we need are on the last line.
-    while IFS= read -r line; do stat_line=$line; done 2>/dev/null < "$1"
-    [ -n "$stat_line" ]
-}
 live_group_member() {
     local group="$1" session="$2" path pid
     for path in /proc/[0-9]*/stat; do
@@ -109,14 +99,14 @@ live_group_member() {
         pid=${pid##*/}
         [ "$pid" != "$$" ] && [ "$pid" != "$group" ] || continue
         read_process_stat "$path" || continue
-        set -- ${stat_line##*) }
+        set -- $proc_stat_fields
         case "$1" in Z|X) continue ;; esac
         [ "$3" = "$group" ] && [ "$4" = "$session" ] && return 0
     done
     return 1
 }
 if read_process_stat "/proc/$$/stat"; then
-    set -- ${stat_line##*) }
+    set -- $proc_stat_fields
     # GNU timeout is the group leader; neither it nor this wrapper is task work.
     while live_group_member "$3" "$4"; do sleep 0.05; done
 fi
