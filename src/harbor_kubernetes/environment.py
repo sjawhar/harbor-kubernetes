@@ -427,7 +427,7 @@ def _as_user_command(script: str, user: str | int | None, *, detached: bool) -> 
     else:
         lookup = ""
         account = shlex.quote(user)
-    return f"{lookup}su {account} -s /bin/bash {option} {shlex.quote(script)}"
+    return f"{lookup}exec su {account} -s /bin/bash {option} {shlex.quote(script)}"
 
 
 def _timed_out_result(timeout_sec: int | None) -> ExecResult:

@@ -1204,6 +1204,57 @@ def _running(pid: int) -> bool:
     return status.rpartition(") ")[2].split()[0] not in {"Z", "X"}
 
 
+@pytest.mark.parametrize("timeout_sec", [5, _LONG_SEC], ids=["attached", "detached"])
+async def test_gnu_timeout_kills_term_ignoring_root_shell_and_child(
+    detached: tuple[KubernetesEnvironment, _LocalPod],
+    coreutils: _CoreutilsOnPath,
+    tmp_path: Path,
+    timeout_sec: int,
+) -> None:
+    environment, pod = detached
+    pod.allow_attached = True
+    gnu_timeout = shlex.quote(coreutils.real["timeout"])
+    fast_timeout = tmp_path / "fast-timeout"
+    # Shorten only the command's timeout and grace, not prepare or the lease.
+    _test_executable(
+        fast_timeout,
+        "#!/bin/sh\n"
+        + 'if [ "$1" = -k ]; then\n'
+        + "    shift 3\n"
+        + f'    exec {gnu_timeout} -k 0.5 1 "$@"\n'
+        + "fi\n"
+        + f'exec {gnu_timeout} "$@"\n',
+    )
+    coreutils.real["timeout"] = str(fast_timeout)
+    coreutils.install_with_gnu_fallbacks(default_banner=_GNU_BANNER)
+    parent_pid = tmp_path / "parent-pid"
+    child_pid = tmp_path / "child-pid"
+    child = shlex.join(
+        [
+            "bash",
+            "-c",
+            """trap '' TERM; printf '%s\\n' "$$" > "$1"; exec sleep 4""",
+            "child",
+            str(child_pid),
+        ]
+    )
+    command = (
+        "exec </dev/null >/dev/null 2>&1; trap '' TERM; "
+        + f'printf "%s\\n" "$$" > {shlex.quote(str(parent_pid))}; '
+        + f'{child} & wait "$!"'
+    )
+    result = await environment.exec(command, user=0, timeout_sec=timeout_sec)
+    pids = [int(path.read_text(encoding="ascii")) for path in (parent_pid, child_pid)]
+    assert result.return_code == 137, (
+        f"Expected SIGKILL, got {result.return_code}. "
+        + f"Live task PIDs: {[pid for pid in pids if _running(pid)]}"
+    )
+    deadline = time.monotonic() + 1
+    while any(_running(pid) for pid in pids) and time.monotonic() < deadline:
+        await asyncio.sleep(0.02)
+    assert not any(_running(pid) for pid in pids), f"Task PIDs: {pids}"
+
+
 @pytest.mark.parametrize("revoke", [False, True], ids=["consumed", "revoked"])
 async def test_detached_exec_retires_the_lease_without_waiting_for_ttl(
     detached: tuple[KubernetesEnvironment, _LocalPod],
