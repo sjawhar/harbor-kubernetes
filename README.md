@@ -53,6 +53,8 @@ line of stdout contains `(GNU coreutils)`. For `dd` only, a line starting with
 `dd (coreutils) ` also qualifies.
 The runner selects absolute paths before applying the task's working directory,
 user, or environment and uses those paths throughout the exec or probe.
+The DNS probe uses the same `timeout` executable to limit the connection attempt
+and the probe as a whole.
 If no GNU executable qualifies, the command or DNS probe fails before it starts
 and reports the missing tool.
 

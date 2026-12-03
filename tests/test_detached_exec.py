@@ -599,7 +599,6 @@ exec "$3" -c "$5"
     )
 
     # Subsequent detached shells cannot find the prefixed tools by name.
-    # Leave working defaults reachable so the baseline still runs the command.
     prepare_calls = 0
 
     def change_path_after_prepare() -> None:
@@ -1022,8 +1021,6 @@ async def test_exec_with_gnu_defaults_keeps_a_signalled_command_result(
     coreutils: _CoreutilsOnPath,
     timeout: int,
 ) -> None:
-    # At 87650339 both paths returned the shell's report of the signal. A
-    # command killed by a signal before its timeout is not R3's exception.
     environment, pod = detached
     pod.allow_attached = True
     coreutils.install_with_gnu_fallbacks(default_banner=_GNU_BANNER)
@@ -1748,10 +1745,6 @@ async def test_exec_that_signals_its_own_group_returns_as_at_87650339(
     timeout: int,
     stderr: str,
 ) -> None:
-    # A command that sends TERM to its own process group, as `trap 'kill 0'
-    # EXIT` does, ends before its timeout. At 87650339 both paths returned
-    # these results at once, and a background process that survives TERM
-    # kept running.
     environment, pod = detached
     pod.allow_attached = True
     _, ready, term = stubborn_child
