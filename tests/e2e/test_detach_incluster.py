@@ -9,6 +9,8 @@ select another root-capable image with Bash, coreutils, util-linux, getent
 and a nobody user.
 Set HARBOR_E2E_RUNNER_POD_NAME from the Job pod's metadata.name to copy its
 node selectors, affinity and tolerations to the test pod.
+For the P1 timeout test, set HARBOR_E2E_P1_TIMEOUT=1 and HARBOR_E2E_IMAGE
+to the published P1 agent image by digest.
 """
 
 from __future__ import annotations
@@ -17,6 +19,7 @@ import asyncio
 import base64
 import json
 import os
+import re
 import shlex
 import time
 from collections.abc import Generator, Iterator
@@ -101,6 +104,13 @@ def _projected_subject() -> str:
 def harbor_runner_pod(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> Iterator[tuple[KubernetesEnvironment, KubernetesApis]]:
+    image = os.environ.get("HARBOR_E2E_IMAGE", "ubuntu:24.04")
+    if os.environ.get("HARBOR_E2E_P1_TIMEOUT") == "1" and not re.fullmatch(
+        r"[^@\s]+@sha256:[0-9a-f]{64}", image
+    ):
+        pytest.fail(
+            "Set HARBOR_E2E_IMAGE to the P1 agent's @sha256 digest (64 hex digits)."
+        )
     runner_namespace = (
         (_PROJECTED_ACCOUNT / "namespace").read_text(encoding="ascii").strip()
     )
@@ -110,7 +120,6 @@ def harbor_runner_pod(
         == f"system:serviceaccount:{runner_namespace}:{service_account}"
     )
     namespace = os.environ.get("HARBOR_E2E_NAMESPACE", runner_namespace)
-    image = os.environ.get("HARBOR_E2E_IMAGE", "ubuntu:24.04")
     environment_dir = tmp_path / "environment"
     owner = f"harbor-detach-e2e-{uuid4().hex}"
     environment_dir.mkdir()
@@ -262,8 +271,16 @@ for i in $(seq 20); do
     if ! live "$parent" && ! live "$child"; then exit 0; fi
     sleep 0.05
 done
-echo "processes $parent and $child survived cleanup" >&2
-exit 1
+survived=0
+if live "$parent"; then
+    echo "parent shell PID $parent survived timeout or cleanup" >&2
+    survived=1
+fi
+if live "$child"; then
+    echo "child PID $child survived timeout or cleanup" >&2
+    survived=1
+fi
+exit "$survived"
 """
 
 
@@ -450,3 +467,132 @@ async def test_detached_incluster_keeps_the_attached_nonroot_environment_and_lim
         attached.stderr,
         attached.return_code,
     )
+
+
+@pytest.mark.skipif(
+    os.environ.get("HARBOR_E2E_IMAGE") != "ubuntu:18.04",
+    reason="set HARBOR_E2E_IMAGE=ubuntu:18.04 to run the legacy su test",
+)
+async def test_timed_attached_task_user_uses_legacy_su(
+    harbor_runner_pod: tuple[KubernetesEnvironment, KubernetesApis],
+) -> None:
+    environment, apis = harbor_runner_pod
+    nobody_uid = _remote(apis, environment, "id -u nobody")
+    assert int(nobody_uid) > 0
+    result = await environment.exec("id -u", user="nobody", timeout_sec=5)
+    assert result.return_code == 0, result.stderr
+    assert result.stdout == nobody_uid
+
+
+_TERM_IGNORING_CHILD = r"""
+trap '' TERM
+printf '%s\n' "$$" > "$1.tmp"
+mv -- "$1.tmp" "$1"
+exec sleep 600
+"""
+
+
+@pytest.mark.skipif(
+    os.environ.get("HARBOR_E2E_P1_TIMEOUT") != "1",
+    reason="set HARBOR_E2E_P1_TIMEOUT=1 to run the P1 agent timeout proof",
+)
+@pytest.mark.parametrize("timeout", [5, _LONG_SEC], ids=["attached", "detached"])
+async def test_p1_agent_timeout_kills_term_ignoring_processes(
+    harbor_runner_pod: tuple[KubernetesEnvironment, KubernetesApis], timeout: int
+) -> None:
+    environment, apis = harbor_runner_pod
+    prefix = f"/tmp/harbor-p1-timeout-{uuid4().hex}"
+    parent_pid, child_pid = f"{prefix}.parent", f"{prefix}.child"
+    child = shlex.join(["bash", "-ec", _TERM_IGNORING_CHILD, "child", child_pid])
+    # The child inherits these redirects. It cannot keep the exec streams open.
+    command = (
+        "exec </dev/null >/dev/null 2>&1; trap '' TERM; "
+        f'printf "%s\\n" "$$" > {shlex.quote(parent_pid)}; '
+        f'{child} & wait "$!"'
+    )
+    result = await environment.exec(command, user=0, timeout_sec=timeout)
+    await asyncio.sleep(15)
+    check_processes = shlex.join(
+        ["sh", "-ec", _CHILD_GONE, "check-child", parent_pid, child_pid]
+    )
+    pids = _remote(
+        apis,
+        environment,
+        f"test -s {shlex.quote(child_pid)} || "
+        + "{ echo 'child PID was not recorded' >&2; exit 1; }; "
+        + f"{check_processes}; cat {shlex.quote(parent_pid)} {shlex.quote(child_pid)}",
+    )
+    parent, child = pids.splitlines()
+    print(
+        f"timeout={timeout}s: parent PID {parent} and child PID {child} not live "
+        + f"after 15s, remote exit {result.return_code}"
+    )
+    assert result.return_code == 137, result.stderr
+
+
+_P1_PROCESS_STATES = r"""
+for path; do
+    test -s "$path" || { echo "PID was not recorded: $path" >&2; exit 1; }
+    pid=$(cat "$path")
+    state=gone
+    if record=$(cat "/proc/$pid/stat" 2>/dev/null); then
+        case "${record##*) }" in
+            [ZX]\ *) state=zombie ;;
+            *) state=live ;;
+        esac
+    fi
+    printf '%s %s\n' "$pid" "$state"
+done
+"""
+
+
+@pytest.mark.skipif(
+    os.environ.get("HARBOR_E2E_P1_TIMEOUT") != "1",
+    reason="set HARBOR_E2E_P1_TIMEOUT=1 to run the P1 agent timeout proof",
+)
+@pytest.mark.parametrize(
+    ("timeout", "times_out"),
+    [(5, True), (_LONG_SEC, True), (_LONG_SEC, False)],
+    ids=["attached", "detached", "detached-exit-0"],
+)
+async def test_p1_agent_task_user_timeout_and_normal_exit(
+    harbor_runner_pod: tuple[KubernetesEnvironment, KubernetesApis],
+    timeout: int,
+    times_out: bool,
+) -> None:
+    environment, apis = harbor_runner_pod
+    prefix = f"/tmp/harbor-p1-nobody-{uuid4().hex}"
+    parent_pid, child_pid = f"{prefix}.parent", f"{prefix}.child"
+    child = shlex.join(["bash", "-ec", _TERM_IGNORING_CHILD, "child", child_pid])
+    finish = (
+        'wait "$!"'
+        if times_out
+        else f"until [ -s {shlex.quote(child_pid)} ]; do sleep 0.05; done; exit 0"
+    )
+    command = (
+        'id -u; exec </dev/null >/dev/null 2>&1; trap "" TERM; '
+        + f'printf "%s\\n" "$$" > {shlex.quote(parent_pid)}; '
+        + f"{child} & {finish}"
+    )
+    result = await environment.exec(command, user="nobody", timeout_sec=timeout)
+    await asyncio.sleep(15)
+    check_processes = shlex.join(
+        ["sh", "-ec", _P1_PROCESS_STATES, "check-pids", parent_pid, child_pid]
+    )
+    states = _remote(apis, environment, check_processes).splitlines()
+    print(
+        f"nobody limit={timeout}s expected_timeout={times_out}: "
+        + f"remote exit={result.return_code}, stdout={result.stdout!r}, "
+        + f"stderr={result.stderr!r}; 15s later, shell and child: {states}"
+    )
+    _, parent_state = states[0].split()
+    _, child_state = states[1].split()
+    assert parent_state in {"gone", "zombie"}, states[0]
+    if times_out:
+        assert child_state in {"gone", "zombie"}, states[1]
+        assert result.return_code in {124, 137}, result.stderr
+    else:
+        assert child_state == "live", states[1]
+        assert result.return_code == 0, result.stderr
+    nobody_uid = _remote(apis, environment, "id -u nobody").strip()
+    assert int(nobody_uid) > 0 and (result.stdout or "").strip() == nobody_uid

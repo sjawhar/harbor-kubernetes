@@ -7,8 +7,10 @@ import json
 import os
 import pwd
 import stat
+import subprocess
 import threading
 import time
+from collections.abc import Mapping
 from pathlib import Path
 from typing import override
 
@@ -720,14 +722,86 @@ async def test_a_no_network_policy_the_cni_never_enforces_fails_closed(
         await environment.set_network_policy(_policy(NetworkMode.NO_NETWORK))
 
 
-def test_the_egress_probe_targets_an_explicit_cluster_dns_ip_not_the_pods_resolver() -> (
-    None
-):
-    from harbor_kubernetes.environment import egress_probe
+async def test_egress_convergence_uses_remote_command_and_reports_its_launch_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class ShellProbeCluster(FakeCluster):
+        @override
+        def open_exec(
+            self, pod: str, namespace: str, command: list[str], stdin: bool
+        ) -> FakeExecStream:
+            if len(command) == 3 and "/dev/tcp/" in command[-1]:
+                # Run the real probe script, but never open a socket in this test.
+                assert "missing-egress-hook" in command[-1]
+                return FakeExecStream(command, None, attempt_timeout_sec=5)
+            return super().open_exec(pod, namespace, command, stdin)
 
-    probe = egress_probe("172.20.0.10")
-    assert "/dev/tcp/172.20.0.10/53" in probe
-    assert "/etc/resolv.conf" not in probe
+    environment = _environment(tmp_path, ShellProbeCluster(), workdir=tmp_path)
+    await environment.start(False)
+    build_command = environment.remote_command
+
+    def failing_hook(
+        command: str,
+        *,
+        cwd: str | None = None,
+        env: Mapping[str, str] | None = None,
+        user: str | int | None = None,
+        timeout_sec: int | None = None,
+    ) -> str:
+        assert user == "root"
+        return build_command(
+            'printf "probe hook: %s|%s\\n" "$PWD" "$PROBE_TOKEN" >&2; '
+            + "exec ./missing-egress-hook; "
+            + command,
+            cwd=cwd,
+            env=env,
+            user=user,
+            timeout_sec=timeout_sec,
+        )
+
+    monkeypatch.setattr(environment, "remote_command", failing_hook)
+    environment.POLICY_CONVERGE_TIMEOUT_SEC = 0.0
+    environment.default_user = "task-user"
+    monkeypatch.setattr(
+        environment, "_persistent_env", {"PROBE_TOKEN": "task environment"}
+    )
+    with pytest.raises(
+        RuntimeError, match=r"Egress probe .* failed \(exit 127\)"
+    ) as error:
+        await environment.set_network_policy(_policy(NetworkMode.NO_NETWORK))
+
+    diagnostic = str(error.value)
+    assert f"probe hook: {tmp_path}|task environment" in diagnostic
+    assert "missing-egress-hook" in diagnostic
+    assert "GNU coreutils" not in diagnostic
+
+
+@pytest.mark.parametrize("user", [0, "root"])
+def test_remote_command_untimed_root_preserves_shell_signal_result(
+    tmp_path: Path, user: str | int
+) -> None:
+    environment = _environment(tmp_path, FakeCluster())
+    workdir = tmp_path / "task's workdir"
+    workdir.mkdir()
+    token = "task's environment"
+    script = environment.remote_command(
+        'printf "%s|%s\\n" "$PWD" "$PROBE_TOKEN"; '
+        + "printf 'task stderr\\n' >&2; "
+        + 'kill -KILL "$$"',
+        cwd=str(workdir),
+        env={"PROBE_TOKEN": token},
+        user=user,
+    )
+
+    result = subprocess.run(
+        ["dash", "-c", script], capture_output=True, check=False, text=True, timeout=5
+    )
+
+    assert (result.stdout, result.stderr, result.returncode) == (
+        f"{workdir}|{token}\n",
+        "task stderr\nKilled\n",
+        137,
+    )
 
 
 async def test_the_convergence_target_is_the_runners_non_loopback_nameserver(
@@ -781,6 +855,10 @@ def _shadow_su(directory: Path, record: Path) -> None:
     su = directory / "su"
     su.write_text(
         "#!/bin/sh\n"
+        + 'if [ "$*" = "--session-command=: --help" ]; then\n'
+        + "    printf '%s\\n' --session-command\n"
+        + "    exit 0\n"
+        + "fi\n"
         + f'printf "[%s]\\n" "$1" >> {record}\n'
         + 'shift; shell=$2; shift 2; exec "$shell" -c "$2"\n',
         encoding="utf-8",

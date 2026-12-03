@@ -22,8 +22,12 @@ from websocket import (
 )
 
 from harbor_kubernetes._async_work import run_file_work, shield_and_finish
+from harbor_kubernetes._coreutils import (
+    PROC_STAT_READER,
+    RESOLVE_GNU_COREUTIL,
+    timed_command,
+)
 from harbor_kubernetes.transport import (
-    TIMEOUT_KILL_AFTER_SEC,
     KubernetesExecStreamClosedError,
     KubernetesPodGoneError,
     decode_output,
@@ -31,6 +35,9 @@ from harbor_kubernetes.transport import (
 
 _PERMIT_LOST: Final = 46
 _STATE_MISSING: Final = 47
+_STAT_FAILED: Final = 48
+_GNU_PREFLIGHT_REJECTED: Final = 49
+_GNU_PREFLIGHT_REPLY: Final = "missing-gnu"
 _READ_BYTES: Final = 4 * 1024 * 1024
 _RUNTIME_ROOT: Final = "/run"
 _STATE_DIR_NAME: Final = "harbor-kubernetes"
@@ -41,15 +48,15 @@ PATH_ASSIGNMENTS: Final = (
     f"system_root=/\nruntime_root={_RUNTIME_ROOT}\ntrusted_uid=0\n"
 )
 _MISSING = r"""
-missing() { printf 'Detached exec requires %s in the task image\n' "$1" >&2; exit 1; }
+missing() { printf 'Detached exec requires %s in the task image\n' "$1" >&2; exit "${2:-1}"; }
 """
 
 # Only prepare can create the shared root. No stage follows a symlink or walks
 # through an ancestor writable by the task user.
 _PATHS = (
-    _MISSING
-    + PATH_ASSIGNMENTS
+    PATH_ASSIGNMENTS
     + f"permit_lost={_PERMIT_LOST}\nstate_missing={_STATE_MISSING}\n"
+    + f"stat_failed={_STAT_FAILED}\n"
     + f'state_root="$runtime_root/{_STATE_DIR_NAME}"\n'
     + r"""
 directory=$1
@@ -61,7 +68,7 @@ unsafe() { printf 'Unsafe detached exec state path: %s\n' "$1" >&2; exit 1; }
 
 ancestor() {
     [ ! -L "$1" ] && [ -d "$1" ] || unsafe "$1"
-    owner_mode=$(stat -c '%u %a' -- "$1" 2>/dev/null) || missing 'stat -c'
+    owner_mode=$("$gnu_stat" -c '%u %a' -- "$1" 2>/dev/null) || missing 'stat -c' "$stat_failed"
     mode=${owner_mode#* }
     case "$mode" in ''|*[!0-7]*) missing 'stat -c' ;; esac
     [ "${owner_mode%% *}" = "$trusted_uid" ] && [ "$((0$mode & 022))" -eq 0 ] || unsafe "$1"
@@ -69,7 +76,7 @@ ancestor() {
 
 valid_private_dir() {
     [ ! -L "$1" ] && [ -d "$1" ] &&
-        [ "$(stat -c '%u %a' -- "$1" 2>/dev/null)" = "$trusted_uid 700" ]
+        [ "$("$gnu_stat" -c '%u %a' -- "$1" 2>/dev/null)" = "$trusted_uid 700" ]
 }
 
 private_dir() {
@@ -98,10 +105,22 @@ ancestor "$runtime_root"
 case "${directory##*/}" in harbor-exec-*) ;; *) unsafe "$directory" ;; esac
 """
 )
-_EXISTING_ROOT = _PATHS + 'require_state "$state_root"\n'
+_REQUIRE_ROOT = _PATHS + 'require_state "$state_root"\n'
+_EXISTING_ROOT = _MISSING + "gnu_stat=$2\n" + _REQUIRE_ROOT
+
+SU_SESSION_COMMAND_PROBE: Final = r"""
+su_supports_session_command() {
+    # Exercise option parsing and exit through help, without opening a PAM session.
+    local help
+    help=$(LC_ALL=C su --session-command=: --help 2>/dev/null) || return 1
+    case "$help" in *--session-command*) return 0 ;; esac
+    return 1
+}
+"""
 
 _PROBE = (
     _MISSING
+    + SU_SESSION_COMMAND_PROBE
     + r"""
 cd -- "$1" || exit
 setsid -f --wait sh -c 'exit 23' >/dev/null 2>&1
@@ -112,27 +131,33 @@ setsid -f --wait sh -c 'exit 23' >/dev/null 2>&1
     [ "$?" -eq 42 ]
 ) 8>lock 9>lock 2>/dev/null || missing 'flock -E/-w'
 printf 1234 > source || exit
-[ "$(dd if=source bs=4 iflag=count_bytes count=2 status=none 2>/dev/null)" = 12 ] ||
+[ "$("$3" if=source bs=4 iflag=count_bytes count=2 status=none 2>/dev/null)" = 12 ] ||
     missing 'dd iflag=count_bytes'
-[ "$(stat -c '%s' source 2>/dev/null)" = 4 ] || missing 'stat -c'
+[ "$("$4" -c '%s' source 2>/dev/null)" = 4 ] || missing 'stat -c'
 mkdir target-dir || exit
 if mv -T -- source target-dir 2>/dev/null; then
     missing 'mv -T'
 fi
 mv -T -- source destination 2>/dev/null && [ -f destination ] || missing 'mv -T'
 if [ "$2" = yes ]; then
-    # Exercise option parsing and exit through help, without opening a PAM session.
-    help=$(LC_ALL=C su --session-command=: --help 2>/dev/null) || missing 'su --session-command'
-    case "$help" in
-        *--session-command*) ;;
-        *) missing 'su --session-command' ;;
-    esac
+    su_supports_session_command || missing 'su --session-command'
 fi
 """
 )
 
 _PREPARE = (
-    _PATHS
+    _MISSING
+    + RESOLVE_GNU_COREUTIL
+    + f"""
+missing_gnu() {{
+    printf '%s\\n' '{_GNU_PREFLIGHT_REPLY}'
+    missing "GNU coreutils ($1)" {_GNU_PREFLIGHT_REJECTED}
+}}
+gnu_timeout=$(resolve_gnu_coreutil timeout) || missing_gnu timeout
+gnu_dd=$(resolve_gnu_coreutil dd) || missing_gnu dd
+gnu_stat=$(resolve_gnu_coreutil stat) || missing_gnu stat
+"""
+    + _PATHS
     + r"""
 umask 077
 if ! present "$state_root"; then
@@ -144,13 +169,13 @@ fi
 # Some filesystems propagate setgid even when mkdir requests ordinary mode bits.
 # Normalize only a trusted, already-private directory in the reserved location.
 if [ ! -L "$state_root" ] && [ -d "$state_root" ] &&
-    [ "$(stat -c '%u %a' -- "$state_root" 2>/dev/null)" = "$trusted_uid 2700" ]; then
+    [ "$("$gnu_stat" -c '%u %a' -- "$state_root" 2>/dev/null)" = "$trusted_uid 2700" ]; then
     chmod g-s -- "$state_root" || exit
 fi
 require_state "$state_root"
 probe=$(mktemp -d -- "$state_root/.probe-XXXXXXXX") || exit
 trap 'rm -rf -- "$probe"' 0
-timeout "$4" sh -c "$5" harbor-detach-probe "$probe" "$3" || exit
+"$gnu_timeout" "$4" sh -c "$5" harbor-detach-probe "$probe" "$3" "$gnu_dd" "$gnu_stat" || exit
 
 # This session can create a permit even after an unobserved prepare call. It
 # exits shortly after start consumes it or cleanup revokes it. It never removes
@@ -161,14 +186,15 @@ setsid sh -c '
         rmdir -- "$staged" 2>/dev/null || :
         exit 1
     fi
-    timeout "$2" sh -c '\''while [ -d "$1" ]; do sleep 0.05; done'\'' sh "$1"
+    "$3" "$2" sh -c '\''while [ -d "$1" ]; do sleep 0.05; done'\'' sh "$1"
     rmdir -- "$1" 2>/dev/null || :
-' harbor-detach-permit "$permit" "$2" </dev/null >/dev/null 2>&1 &
+' harbor-detach-permit "$permit" "$2" "$gnu_timeout" </dev/null >/dev/null 2>&1 &
 lease=$!
 until private_dir "$permit"; do
     kill -0 "$lease" 2>/dev/null || { echo 'Could not prepare detached launch permit' >&2; exit 1; }
     sleep 0.01
 done
+printf '%s\000' "$gnu_timeout" "$gnu_dd" "$gnu_stat"
 """
 )
 
@@ -197,7 +223,7 @@ cd -- "$directory" || exit
         no_permit
     fi
     : > stdin || exit
-    setsid sh -c "$2" harbor-detach-supervisor "$3" "$4" "$workdir" "$mask" \
+    setsid sh -c "$3" harbor-detach-supervisor "$4" "$5" "$workdir" "$mask" "$gnu_stat" \
         < stdin > supervisor.stderr 2>&1 9>&- &
 ) 9>>lock
 """
@@ -210,18 +236,19 @@ setsid --wait sh -c "$1" harbor-detach-group "$2" "$3" "$4" 8>&-
 code=$?
 {
     printf '%s\n' "$code" &&
-    stat -c '%s' stdout stderr
+    "$5" -c '%s' stdout stderr
 } > status.tmp && mv -T -- status.tmp status
 """
 
-# The command may change the leader's executable name. Read the fields after
-# the final ') ' in /proc/PID/stat and require the original session and group.
-_GROUP_IDENTITY = r"""
+# The leader may change its executable name; its session and group must match.
+_GROUP_IDENTITY = (
+    PROC_STAT_READER
+    + r"""
 valid_pgid() { case "$1" in ''|0*|1|*[!0-9]*) return 1 ;; esac; }
 group_member_start_time() {
-    local pid="$1" pgid="$2" line
-    IFS= read -r line 2>/dev/null < "/proc/$pid/stat" || return 1
-    set -- ${line##*) }
+    local pid="$1" pgid="$2"
+    read_process_stat "/proc/$pid/stat" || return 1
+    set -- $proc_stat_fields
     [ "$3" = "$pgid" ] && [ "$4" = "$pgid" ] || return 1
     case "${20}" in ''|*[!0-9]*) return 1 ;; esac
     member_start_time=${20}
@@ -234,6 +261,7 @@ leader_matches() {
     group_member_start_time "$1" "$1" && [ "$member_start_time" = "$2" ]
 }
 """
+)
 
 _GROUP = (
     _GROUP_IDENTITY
@@ -285,11 +313,11 @@ _READ = (
     + r"""
 require_state "$directory"
 cd -- "$directory" || exit
-if [ "$4" -ne 0 ]; then
-    dd if=stdout bs="$2" skip="$3" iflag=count_bytes count="$4" status=none || exit
+if [ "$6" -ne 0 ]; then
+    "$3" if=stdout bs="$4" skip="$5" iflag=count_bytes count="$6" status=none || exit
 fi
-if [ "$5" -ne 0 ]; then
-    dd if=stderr bs="$2" skip="$3" iflag=count_bytes count="$5" status=none >&2
+if [ "$7" -ne 0 ]; then
+    "$3" if=stderr bs="$4" skip="$5" iflag=count_bytes count="$7" status=none >&2
 fi
 """
 )
@@ -392,7 +420,17 @@ esac
 
 
 _CLEANUP = (
-    _EXISTING_ROOT
+    _MISSING
+    + RESOLVE_GNU_COREUTIL
+    + r"""
+gnu_stat=$2
+# A lost prepare reply may still have created a permit. Only stat is needed
+# to revoke it; if it cannot be verified, the lease will expire on its own.
+if [ -z "$gnu_stat" ]; then
+    gnu_stat=$(resolve_gnu_coreutil stat) || missing 'GNU coreutils (stat)'
+fi
+"""
+    + _REQUIRE_ROOT
     + _REVOKE
     + r"""
 if private_dir "$directory"; then
@@ -412,6 +450,14 @@ class _StateMissingError(RuntimeError):
 
 
 class _PermitLostError(RuntimeError):
+    pass
+
+
+class _StatFailedError(RuntimeError):
+    pass
+
+
+class _GnuPreflightError(RuntimeError):
     pass
 
 
@@ -462,6 +508,25 @@ class DetachedTiming:
 
 
 @dataclass(frozen=True)
+class _GnuTools:
+    timeout: str
+    dd: str
+    stat: str
+
+    @classmethod
+    def from_prepare(cls, reply: bytes) -> _GnuTools:
+        try:
+            timeout, dd, stat, end = reply.decode().split("\0")
+            if end or not all(path.startswith("/") for path in (timeout, dd, stat)):
+                raise ValueError
+        except ValueError as error:
+            raise RuntimeError(
+                "Detached exec prepare returned invalid tool paths"
+            ) from error
+        return cls(timeout, dd, stat)
+
+
+@dataclass(frozen=True)
 class _Group:
     pgid: int
     start_time: int
@@ -486,17 +551,6 @@ def _member_proofs(reply: bytes) -> tuple[str, ...]:
         ):
             proofs.append(token.decode("ascii"))
     return tuple(proofs)
-
-
-def with_detached_timeout(script: str, timeout_sec: int | None) -> str:
-    if timeout_sec is None:
-        return script
-    # GNU timeout becomes the existing group leader, so its timeout and
-    # signals from a separate exec reach the same group.
-    return (
-        f"exec timeout -k {TIMEOUT_KILL_AFTER_SEC} {timeout_sec} "
-        f"sh -c {shlex.quote(script)}"
-    )
 
 
 def _decode_files(stdout: BinaryIO, stderr: BinaryIO) -> tuple[str, str]:
@@ -548,6 +602,7 @@ class DetachedExec:
         stdout_sink: BinaryIO | None = None,
         stderr_sink: BinaryIO | None = None,
     ) -> _Response:
+        stderr_offset = stderr_sink.tell() if stderr_sink is not None else 0
         code, stdout, stderr = await self._run(
             ["sh", "-c", script, f"harbor-detach-{stage}", *args],
             stdout_sink=stdout_sink,
@@ -559,7 +614,23 @@ class DetachedExec:
                 f"Detached exec state directory disappeared: {self._directory}"
             )
         if code:
-            error = _PermitLostError if code == _PERMIT_LOST else RuntimeError
+            error: type[RuntimeError]
+            if code == _PERMIT_LOST:
+                error = _PermitLostError
+            elif code == _STAT_FAILED:
+                error = _StatFailedError
+                if stderr_sink is not None and not stderr:
+                    stderr_sink.seek(stderr_offset)
+                    stderr = stderr_sink.read()
+            elif (
+                code == _GNU_PREFLIGHT_REJECTED
+                and stage == "prepare"
+                and stdout == f"{_GNU_PREFLIGHT_REPLY}\n".encode()
+            ):
+                # A later helper can return the same status, but not this reply.
+                error = _GnuPreflightError
+            else:
+                error = RuntimeError
             raise error(
                 f"Detached exec {stage} failed (exit {code}): {decode_output(stderr).strip()}"
             )
@@ -584,7 +655,7 @@ class DetachedExec:
                 stdout_sink=stdout_sink,
                 stderr_sink=stderr_sink,
             )
-        except _StateMissingError:
+        except (_StateMissingError, _StatFailedError):
             # The exec can land on a new container after an earlier GET.
             await self._verify_identity(deadline)
             raise
@@ -606,14 +677,23 @@ class DetachedExec:
             raise RuntimeError("Detached exec published an invalid output size")
         return code, stdout_size, stderr_size
 
-    async def _send_start(self, script: str, deadline: float) -> Exception | None:
+    async def _send_start(
+        self, script: str, deadline: float, tools: _GnuTools
+    ) -> Exception | None:
         try:
             await self._exchange(
-                deadline, "start", _START, self._directory, _SUPERVISOR, _GROUP, script
+                deadline,
+                "start",
+                _START,
+                self._directory,
+                tools.stat,
+                _SUPERVISOR,
+                _GROUP,
+                script,
             )
-        except (_PermitLostError, _StateMissingError):
-            # A pod can change between the GET and the exec. Start still needs
-            # the permit in its actual receiver; refresh identity on rejection.
+        except (_PermitLostError, _StateMissingError, _StatFailedError):
+            # Refresh identity on receiver rejection: the pod can change
+            # between the GET and the exec.
             await self._verify_identity(deadline)
             raise
         except Exception as error:
@@ -623,7 +703,11 @@ class DetachedExec:
         return None
 
     async def _wait_started(
-        self, start_end: float, attempt_end: float, start_error: Exception | None
+        self,
+        start_end: float,
+        attempt_end: float,
+        start_error: Exception | None,
+        stat_path: str,
     ) -> _Completion | None:
         diagnostic = b""
         last_error = start_error
@@ -632,7 +716,7 @@ class DetachedExec:
                 while True:
                     try:
                         stdout, stderr = await self._checked_exchange(
-                            attempt_end, "status", _STATUS, self._directory
+                            attempt_end, "status", _STATUS, self._directory, stat_path
                         )
                     except _StateMissingError:
                         if start_error is None:
@@ -710,11 +794,13 @@ class DetachedExec:
                 last_error or error
             )
 
-    async def _wait_completed(self, deadline: float | None) -> _Completion:
+    async def _wait_completed(
+        self, deadline: float | None, stat_path: str
+    ) -> _Completion:
         while True:
             await asyncio.sleep(self._timing.poll_sec)
             stdout, stderr = await self._retry(
-                deadline, "status", _STATUS, self._directory
+                deadline, "status", _STATUS, self._directory, stat_path
             )
             if not stdout:
                 raise RuntimeError("Detached exec lost its start mark")
@@ -723,7 +809,11 @@ class DetachedExec:
                 return completion
 
     async def _read_output(
-        self, deadline: float | None, stdout_size: int, stderr_size: int
+        self,
+        deadline: float | None,
+        stdout_size: int,
+        stderr_size: int,
+        tools: _GnuTools,
     ) -> tuple[str, str]:
         size = max(stdout_size, stderr_size)
         if not size:
@@ -735,6 +825,8 @@ class DetachedExec:
                     "read",
                     _READ,
                     self._directory,
+                    tools.stat,
+                    tools.dd,
                     str(_READ_BYTES),
                     str(offset // _READ_BYTES),
                     str(max(0, min(_READ_BYTES, stdout_size - offset))),
@@ -749,7 +841,7 @@ class DetachedExec:
                 )
             return await run_file_work(partial(_decode_files, stdout, stderr))
 
-    async def _cleanup(self, *, cancel: bool) -> None:
+    async def _cleanup(self, *, cancel: bool, stat_path: str) -> None:
         # Give each operation a fresh budget even if the caller's deadline expired.
         budget = 2 * self._timing.attempt_sec
 
@@ -779,6 +871,7 @@ class DetachedExec:
                             "cancel",
                             _REVOKE_UNCONFIRMED,
                             self._directory,
+                            stat_path,
                             outage_sec=budget,
                         )
                         if mark:
@@ -816,23 +909,30 @@ class DetachedExec:
                         *proof,
                         *members,
                     )
-            await best_effort("cleanup", _CLEANUP, self._directory)
+            await best_effort("cleanup", _CLEANUP, self._directory, stat_path)
         except KubernetesPodGoneError:
             # A replacement has none of this invocation's state. In particular,
             # losing the pod here must not discard an already complete result.
             pass
 
     async def run(
-        self, script: str, *, needs_su: bool, deadline: asyncio.Timeout
+        self,
+        script: str,
+        *,
+        needs_su: bool,
+        deadline: asyncio.Timeout,
+        timeout_sec: int | None = None,
     ) -> ExecResult:
         start_attempted = False
         complete = False
+        prepare_rejected = False
+        tools: _GnuTools | None = None
         loop = asyncio.get_running_loop()
         try:
             async with deadline:
                 end = deadline.when()
                 self._identity = await self._read_identity(self._attempt(end))
-                await self._exchange(
+                prepared, _ = await self._exchange(
                     end,
                     "prepare",
                     _PREPARE,
@@ -842,26 +942,43 @@ class DetachedExec:
                     str(self._timing.attempt_sec),
                     _PROBE,
                 )
+                tools = _GnuTools.from_prepare(prepared)
+                if timeout_sec is not None:
+                    # GNU timeout becomes the existing group leader.
+                    script = timed_command(
+                        shlex.quote(script),
+                        shlex.quote(tools.timeout),
+                        timeout_sec,
+                        replace_shell=True,
+                    )
                 start_end = loop.time() + self._timing.start_sec
                 start_bound = start_end if end is None else min(start_end, end)
                 # A failed GET has not sent start. Never take it for a lost reply.
                 await self._verify_identity(start_bound)
                 start_attempted = True
-                start_error = await self._send_start(script, start_bound)
+                start_error = await self._send_start(script, start_bound, tools)
                 completion = await self._wait_started(
-                    start_end, start_bound, start_error
+                    start_end, start_bound, start_error, tools.stat
                 )
                 if completion is None:
-                    completion = await self._wait_completed(end)
+                    completion = await self._wait_completed(end, tools.stat)
                 code, stdout_size, stderr_size = completion
-                stdout, stderr = await self._read_output(end, stdout_size, stderr_size)
+                stdout, stderr = await self._read_output(
+                    end, stdout_size, stderr_size, tools
+                )
                 complete = True
                 return ExecResult(stdout=stdout, stderr=stderr, return_code=code)
+        except _GnuPreflightError:
+            prepare_rejected = True
+            raise
         except KubernetesPodGoneError:
             self._identity = None
             raise
         finally:
-            if self._identity is not None:
+            if self._identity is not None and not prepare_rejected:
                 await shield_and_finish(
-                    self._cleanup(cancel=start_attempted and not complete)
+                    self._cleanup(
+                        cancel=start_attempted and not complete,
+                        stat_path=tools.stat if tools is not None else "",
+                    )
                 )

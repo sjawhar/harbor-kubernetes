@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -35,7 +36,9 @@ def test_prepare_wait_accepts_a_permit_renamed_in_between_its_checks(
     for path, mode in ((root, 0o755), (runtime, 0o755), (state, 0o700)):
         path.mkdir()
         path.chmod(mode)
-    script = _remap_detached_path_assignments(_PATHS, runtime)
+    stat_path = shutil.which("gnustat") or shutil.which("stat")
+    assert stat_path is not None
+    script = "gnu_stat=$2\n" + _remap_detached_path_assignments(_PATHS, runtime)
     directory = state / "harbor-exec-permit-race"
 
     done = subprocess.run(
@@ -45,6 +48,7 @@ def test_prepare_wait_accepts_a_permit_renamed_in_between_its_checks(
             script + _RENAME_LANDS_BETWEEN_CHECKS,
             "harbor-detach-prepare",
             str(directory),
+            str(Path(stat_path).absolute()),
         ],
         capture_output=True,
         text=True,
