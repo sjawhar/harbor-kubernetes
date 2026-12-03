@@ -55,6 +55,14 @@ the image's PAM environment and limits. Detached non-root commands need
 `su --session-command` to stay in the command's process group. Numeric IDs need
 `getent` to look up the account name.
 
+On the published P1 agent image, a task shell and child running as
+`nobody` both ignored SIGTERM. With a 5-second limit for attached exec and
+a 121-second limit for detached exec, both returned exit code `124`.
+Fifteen seconds after each return, the task shell was a zombie and its
+child was still alive. Attached `su -c` put the task in a different process
+group and session from GNU `timeout`. Detached `su --session-command` kept
+the task in the same group and session as `timeout`.
+
 Detached commands store their state under `/run/harbor-kubernetes` in the main
 container. The image must provide `/run`. The directory must be writable by root
 but not by task users. The runner accepts only a root-owned state directory with
