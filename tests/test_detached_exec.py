@@ -1532,6 +1532,44 @@ async def test_normal_exec_returns_promptly_and_keeps_its_background_process(
     assert not term.exists()
 
 
+@pytest.mark.usefixtures("short_command_timeout")
+@pytest.mark.parametrize(
+    ("timeout", "stderr"),
+    [(5, "Terminated\n"), (_LONG_SEC, "")],
+    ids=["attached", "detached"],
+)
+async def test_exec_that_signals_its_own_group_returns_as_at_87650339(
+    detached: tuple[KubernetesEnvironment, _LocalPod],
+    stubborn_child: tuple[str, Path, Path],
+    tmp_path: Path,
+    timeout: int,
+    stderr: str,
+) -> None:
+    # A command that sends TERM to its own process group, as `trap 'kill 0'
+    # EXIT` does, ends before its timeout. At 87650339 both paths returned
+    # these results at once, and a background process that survives TERM
+    # kept running.
+    environment, pod = detached
+    pod.allow_attached = True
+    _, ready, term = stubborn_child
+    child = _stubborn_child_command(ready, term)
+    command_started = tmp_path / "task-started-at"
+    command = (
+        f"{_command_start_time(command_started)}; "
+        + f"{child} </dev/null >/dev/null 2>&1 & "
+        + f"while [ ! -s {shlex.quote(str(ready))} ]; do sleep 0.02; done; "
+        + "printf ran; kill 0"
+    )
+    result = await environment.exec(command, user=0, timeout_sec=timeout)
+    elapsed = time.monotonic() - float(command_started.read_text(encoding="ascii"))
+    pid = int(ready.read_text(encoding="ascii"))
+    assert (result.stdout, result.stderr, result.return_code) == ("ran", stderr, 143)
+    assert elapsed < _SHORT_GNU_TIMEOUT_SEC, f"returned after {elapsed:.2f}s"
+    # Outlast the short timeout and its grace: nothing may kill it later.
+    await asyncio.sleep(_SHORT_GNU_TIMEOUT_SEC + 3)
+    assert _running(pid), "the background child died after the command ended"
+
+
 @pytest.mark.parametrize("removed", ["directory", "directory-and-receiver", "root"])
 async def test_detached_exec_reports_missing_state_and_signals_the_confirmed_group(
     detached: tuple[KubernetesEnvironment, _LocalPod],
