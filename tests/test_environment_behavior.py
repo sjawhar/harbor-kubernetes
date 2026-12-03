@@ -836,6 +836,10 @@ def _shadow_su(directory: Path, record: Path) -> None:
     su = directory / "su"
     su.write_text(
         "#!/bin/sh\n"
+        + 'if [ "$*" = "--session-command=: --help" ]; then\n'
+        + "    printf '%s\\n' --session-command\n"
+        + "    exit 0\n"
+        + "fi\n"
         + f'printf "[%s]\\n" "$1" >> {record}\n'
         + 'shift; shell=$2; shift 2; exec "$shell" -c "$2"\n',
         encoding="utf-8",
