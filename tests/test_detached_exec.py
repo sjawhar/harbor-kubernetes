@@ -38,6 +38,7 @@ from harbor_kubernetes.environment import (
     KubernetesApis,
     KubernetesEnvironment,
     KubernetesPodGoneError,
+    egress_probe,
 )
 from harbor_kubernetes.testing import (
     FakeCluster,
@@ -460,6 +461,338 @@ async def test_detached_exec_zero_timeout_uses_no_read_exec_for_empty_output(
 def _test_executable(path: Path, script: str) -> None:
     path.write_text(script, encoding="utf-8")
     path.chmod(0o755)
+
+
+_COREUTILS = ("timeout", "dd", "stat")
+_GNU_BANNER = "{tool} (GNU coreutils) 9.7"
+_UUTILS_BANNER = "{tool} (uutils coreutils) 0.10.0"
+_BUSYBOX_BANNER = "BusyBox v1.36.1 multi-call binary."
+
+
+@final
+class _CoreutilsOnPath:
+    """Give the pod an isolated PATH and record which tools perform operations."""
+
+    def __init__(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.bin = tmp_path / "coreutils"
+        self.support = tmp_path / "support"
+        self.log = tmp_path / "coreutils.log"
+        self.real: dict[str, str] = {}
+        self.bin.mkdir()
+        self.support.mkdir()
+        for name in _COREUTILS:
+            executable = shutil.which(f"gnu{name}") or shutil.which(name)
+            assert executable is not None, f"tests require system {name}"
+            self.real[name] = os.path.abspath(executable)
+        # Give the shell its other utilities without exposing any host GNU aliases.
+        for name in (
+            "bash",
+            "cat",
+            "chmod",
+            "env",
+            "flock",
+            "grep",
+            "head",
+            "mkdir",
+            "mktemp",
+            "mv",
+            "readlink",
+            "realpath",
+            "rm",
+            "rmdir",
+            "setsid",
+            "sh",
+            "sleep",
+        ):
+            executable = shutil.which(name)
+            assert executable is not None, f"tests require system {name}"
+            (self.support / name).symlink_to(os.path.abspath(executable))
+        monkeypatch.setenv("PATH", f"{self.bin}{os.pathsep}{self.support}")
+
+    def install(
+        self,
+        name: str,
+        *,
+        banner: str = _GNU_BANNER,
+        version_status: int = 0,
+        version_on_stderr: bool = False,
+        directory: Path | None = None,
+    ) -> None:
+        tool = name.removeprefix("gnu")
+        if tool == "dd" and banner == _GNU_BANNER:
+            banner = "dd (coreutils) 9.7"
+        version_redirect = " >&2" if version_on_stderr else ""
+        banner_line = shlex.quote(banner.format(tool=tool))
+        _test_executable(
+            (directory or self.bin) / name,
+            f"""#!/bin/sh
+printf '%s\\t%s\\n' "$0" "${{1-}}" >> {shlex.quote(str(self.log))}
+if [ "${{1-}}" = --version ]; then
+    printf '%s\\n' {banner_line}{version_redirect}
+    exit {version_status}
+fi
+exec {shlex.quote(self.real[tool])} "$@"
+""",
+        )
+
+    def install_with_gnu_fallbacks(
+        self, *, default_banner: str, absent_fallback: str | None = None
+    ) -> None:
+        for name in _COREUTILS:
+            self.install(name, banner=default_banner)
+            if name != absent_fallback:
+                self.install(f"gnu{name}")
+
+    def operations(self) -> list[tuple[str, str]]:
+        try:
+            log = self.log.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            return []
+        calls: list[tuple[str, str]] = []
+        for line in log.splitlines():
+            path, _, arg = line.partition("\t")
+            if arg != "--version":
+                calls.append((path, arg))
+        return calls
+
+
+@pytest.fixture
+def coreutils(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _CoreutilsOnPath:
+    return _CoreutilsOnPath(tmp_path, monkeypatch)
+
+
+@pytest.mark.parametrize("timeout", [5, _LONG_SEC], ids=["attached", "detached"])
+async def test_exec_uses_gnu_prefixed_coreutils_with_nonroot_task_path(
+    detached: tuple[KubernetesEnvironment, _LocalPod],
+    coreutils: _CoreutilsOnPath,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    timeout: int,
+) -> None:
+    environment, pod = detached
+    pod.allow_attached = True
+    coreutils.install_with_gnu_fallbacks(default_banner=_UUTILS_BANNER)
+    task_path = tmp_path / "task bin"
+    task_path.mkdir()
+    (task_path / "bash").symlink_to(coreutils.support / "bash")
+    su_args = tmp_path / "su-args"
+    _test_executable(
+        coreutils.support / "su",
+        f"""#!/bin/sh
+if [ "$*" = "--session-command=: --help" ]; then
+    printf '%s\\n' --session-command
+    exit 0
+fi
+[ "$#" -eq 5 ] || exit 1
+printf '%s\\n' "$1" "$2" "$3" "$4" > {shlex.quote(str(su_args))}
+exec "$3" -c "$5"
+""",
+    )
+
+    # Subsequent detached shells cannot find the prefixed tools by name.
+    # Leave working defaults reachable so the baseline still runs the command.
+    prepare_calls = 0
+
+    def change_path_after_prepare() -> None:
+        nonlocal prepare_calls
+        prepare_calls = len(coreutils.operations())
+        for name in _COREUTILS:
+            coreutils.install(name, directory=coreutils.support)
+        monkeypatch.setenv("PATH", str(coreutils.support))
+
+    if timeout == _LONG_SEC:
+        pod.after_prepare = change_path_after_prepare
+    result = await environment.exec(
+        'printf "%s\\n" "$PATH"; printf diagnostic >&2; exit 23',
+        env={"PATH": str(task_path)},
+        user="task-user",
+        timeout_sec=timeout,
+    )
+    assert (result.stdout, result.stderr, result.return_code) == (
+        f"{task_path}\n",
+        "diagnostic",
+        23,
+    )
+    assert su_args.read_text(encoding="utf-8").splitlines() == [
+        "task-user",
+        "-s",
+        "/bin/bash",
+        "--session-command" if timeout == _LONG_SEC else "-c",
+    ]
+    calls = coreutils.operations()
+    gnutimeout, gnudd, gnustat = (
+        str(coreutils.bin / f"gnu{tool}") for tool in _COREUTILS
+    )
+    if timeout == _LONG_SEC:
+        assert {path for path, _ in calls[:prepare_calls]} == {
+            gnutimeout,
+            gnudd,
+            gnustat,
+        }
+        later_calls = set(calls[prepare_calls:])
+        assert {path for path, _ in later_calls} == {gnutimeout, gnudd, gnustat}
+        assert {
+            (gnutimeout, "-k"),
+            (gnudd, "if=stdout"),
+            (gnudd, "if=stderr"),
+            (gnustat, "-c"),
+        } <= later_calls
+        _assert_read_and_cleanup(pod)
+    else:
+        assert calls == [(gnutimeout, "-k")]
+        assert pod.stages == [_ATTACHED]
+
+
+def _run_egress_probe(
+    coreutils: _CoreutilsOnPath, marker: Path
+) -> subprocess.CompletedProcess[str]:
+    # A fake Bash records the attempted connection without opening a socket.
+    _test_executable(
+        coreutils.bin / "bash",
+        f"#!/bin/sh\nprintf '%s\\n' \"$@\" > {shlex.quote(str(marker))}\n",
+    )
+    return subprocess.run(
+        ["/bin/sh", "-c", egress_probe("192.0.2.1")],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        check=False,
+        text=True,
+        timeout=5,
+    )
+
+
+@pytest.mark.parametrize(
+    ("banner", "selected"),
+    [(_UUTILS_BANNER, "gnutimeout"), (_GNU_BANNER, "timeout")],
+    ids=["uutils-default", "gnu-default"],
+)
+def test_egress_probe_selects_gnu_timeout(
+    coreutils: _CoreutilsOnPath, tmp_path: Path, banner: str, selected: str
+) -> None:
+    coreutils.install_with_gnu_fallbacks(default_banner=banner)
+    connected = tmp_path / "connected"
+    result = _run_egress_probe(coreutils, connected)
+    assert (result.stdout, result.stderr, result.returncode) == ("OPEN\n", "", 0)
+    assert connected.is_file()
+    assert coreutils.operations() == [(str(coreutils.bin / selected), "4")]
+
+
+async def test_attached_exec_requires_gnu_timeout_before_start(
+    detached: tuple[KubernetesEnvironment, _LocalPod],
+    coreutils: _CoreutilsOnPath,
+    tmp_path: Path,
+) -> None:
+    environment, pod = detached
+    pod.allow_attached = True
+    coreutils.install("timeout", banner=_UUTILS_BANNER)
+    launched = tmp_path / "launched"
+    result = await environment.exec(f": > {shlex.quote(str(launched))}", timeout_sec=5)
+    assert not launched.exists()
+    assert result.return_code != 0
+    diagnostic = result.stderr or ""
+    assert "timeout" in diagnostic and "GNU coreutils" in diagnostic
+    assert not coreutils.operations()
+
+
+@pytest.mark.parametrize("tool", _COREUTILS)
+async def test_detached_exec_requires_gnu_tool_during_prepare(
+    detached: tuple[KubernetesEnvironment, _LocalPod],
+    coreutils: _CoreutilsOnPath,
+    tmp_path: Path,
+    tool: str,
+) -> None:
+    environment, pod = detached
+    coreutils.install_with_gnu_fallbacks(
+        default_banner=_UUTILS_BANNER, absent_fallback=tool
+    )
+    launched = tmp_path / "launched"
+    with pytest.raises(RuntimeError, match=rf"(?=.*\b{tool}\b)(?=.*GNU coreutils)"):
+        await environment.exec(
+            f": > {shlex.quote(str(launched))}", timeout_sec=_LONG_SEC
+        )
+    assert not launched.exists()
+    assert _PREPARE in pod.stages and _START not in pod.stages
+    assert all(path != str(coreutils.bin / tool) for path, _ in coreutils.operations())
+
+
+def _assert_probe_requires_gnu_timeout(
+    coreutils: _CoreutilsOnPath, connected: Path
+) -> None:
+    result = _run_egress_probe(coreutils, connected)
+    assert not connected.exists()
+    assert result.returncode != 0
+    assert "timeout" in result.stderr and "GNU coreutils" in result.stderr
+    assert "CLOSED" not in result.stdout
+    assert not coreutils.operations()
+
+
+def test_egress_probe_requires_gnu_timeout_before_connect(
+    coreutils: _CoreutilsOnPath, tmp_path: Path
+) -> None:
+    coreutils.install("timeout", banner=_UUTILS_BANNER)
+    _assert_probe_requires_gnu_timeout(coreutils, tmp_path / "connected")
+
+
+@pytest.mark.parametrize(
+    ("banner", "status", "on_stderr"),
+    [
+        (_BUSYBOX_BANNER, 0, False),
+        ("timeout (coreutils) 9.7", 0, False),
+        (_GNU_BANNER, 1, False),
+        (f"{_UUTILS_BANNER}\n{_GNU_BANNER}", 0, False),
+        (_GNU_BANNER, 0, True),
+    ],
+    ids=[
+        "busybox",
+        "no-gnu-in-timeout-banner",
+        "failed-version",
+        "gnu-on-second-line",
+        "gnu-on-stderr",
+    ],
+)
+async def test_attached_exec_rejects_non_gnu_default_timeout(
+    detached: tuple[KubernetesEnvironment, _LocalPod],
+    coreutils: _CoreutilsOnPath,
+    banner: str,
+    status: int,
+    on_stderr: bool,
+) -> None:
+    environment, pod = detached
+    pod.allow_attached = True
+    coreutils.install(
+        "timeout", banner=banner, version_status=status, version_on_stderr=on_stderr
+    )
+    coreutils.install("gnutimeout")
+    result = await environment.exec("printf ran", timeout_sec=5)
+    assert (result.stdout, result.stderr, result.return_code) == ("ran", "", 0)
+    assert coreutils.operations() == [(str(coreutils.bin / "gnutimeout"), "-k")]
+
+
+def test_egress_probe_rejects_non_gnu_prefixed_timeout(
+    coreutils: _CoreutilsOnPath, tmp_path: Path
+) -> None:
+    coreutils.install("timeout", banner=_UUTILS_BANNER)
+    coreutils.install("gnutimeout", banner=_BUSYBOX_BANNER)
+    _assert_probe_requires_gnu_timeout(coreutils, tmp_path / "connected")
+
+
+@pytest.mark.parametrize("timeout", [5, _LONG_SEC], ids=["attached", "detached"])
+async def test_exec_prefers_gnu_defaults_and_preserves_the_result(
+    detached: tuple[KubernetesEnvironment, _LocalPod],
+    coreutils: _CoreutilsOnPath,
+    timeout: int,
+) -> None:
+    environment, pod = detached
+    pod.allow_attached = True
+    coreutils.install_with_gnu_fallbacks(default_banner=_GNU_BANNER)
+    result = await environment.exec(
+        "printf out; printf err >&2; exit 23", timeout_sec=timeout
+    )
+    assert (result.stdout, result.stderr, result.return_code) == ("out", "err", 23)
+    names = _COREUTILS if timeout == _LONG_SEC else ("timeout",)
+    assert {path for path, _ in coreutils.operations()} == {
+        str(coreutils.bin / name) for name in names
+    }
 
 
 async def test_detached_exec_missing_start_mark_reports_supervisor_stderr(
