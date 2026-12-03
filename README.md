@@ -55,6 +55,8 @@ The runner selects absolute paths before applying the task's working directory,
 user, or environment and uses those paths throughout the exec or probe.
 The DNS probe uses the same `timeout` executable to limit the connection attempt
 and the probe as a whole.
+The probe counts a timeout as closed only if the TCP connection attempt started
+but did not finish.
 If no GNU executable qualifies, the command or DNS probe fails before it starts
 and reports the missing tool.
 

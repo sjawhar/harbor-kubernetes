@@ -713,18 +713,18 @@ async def _run_egress_probe(environment: KubernetesEnvironment) -> None:
 
 
 def _record_egress_connect(
-    coreutils: _CoreutilsOnPath, marker: Path, *, endpoint: str = "/dev/null"
+    coreutils: _CoreutilsOnPath, marker: Path, *, connect: str = ": </dev/null"
 ) -> None:
-    # Record the actual Bash arguments, then replace just the socket redirection.
+    # Record the actual Bash arguments and replace only the connect operation.
     _test_executable(
         coreutils.bin / "bash",
         f"""#!/bin/bash
 printf '%s\\n' "$@" >> {shlex.quote(str(marker))}
 [ "$#" -eq 2 ] && [ "$1" = -c ] || exit 2
-target=/dev/tcp/172.20.0.10/53
-endpoint={shlex.quote(shlex.quote(endpoint))}
-command=${{2/"$target"/"$endpoint"}}
-[ "$command" != "$2" ] || exit 2
+target=': </dev/tcp/172.20.0.10/53;'
+connect={shlex.quote(connect + ";")}
+command=${{2/"$target"/"$connect"}}
+case "$command" in "$2"|*'/dev/tcp/'*) exit 2 ;; esac
 exec {shlex.quote(str(coreutils.support / "bash"))} -c "$command"
 """,
     )
@@ -927,13 +927,17 @@ async def test_the_egress_probe_targets_an_explicit_cluster_dns_ip_not_the_pods_
     environment, pod = egress
     coreutils.install("timeout")
     connected = tmp_path / "connected"
-    _record_egress_connect(coreutils, connected, endpoint=str(tmp_path / "refused"))
+    _record_egress_connect(
+        coreutils, connected, connect=f": <{shlex.quote(str(tmp_path / 'refused'))}"
+    )
 
     await _run_egress_probe(environment)
 
     probe = connected.read_text(encoding="utf-8")
-    assert probe.count("/dev/tcp/172.20.0.10/53") == 2
-    assert "/etc/resolv.conf" not in probe
+    assert probe.count(": </dev/tcp/172.20.0.10/53;") == 2
+    assert all(
+        "/etc/resolv.conf" not in arg for stream in pod.streams for arg in stream.argv
+    )
     assert [stream.returncode for stream in pod.streams] == [0, 0]
 
 
@@ -946,27 +950,106 @@ async def test_egress_probe_inner_timeout_stops_the_connect_shell(
     environment, pod = egress
     coreutils.install("timeout")
     monkeypatch.setattr("harbor_kubernetes.environment._EGRESS_CONNECT_TIMEOUT_SEC", 1)
-    marker = shlex.quote(str(tmp_path / "connect-lifetime"))
-    _test_executable(
-        coreutils.bin / "bash",
-        f"""#!/bin/sh
-trap 'echo terminated >> "$log"; exit 0' TERM
-log={marker}
-echo started >> "$log"
-sleep 2
-echo finished-naturally >> "$log"
-""",
+    lifetime = tmp_path / "connect-lifetime"
+    log = shlex.quote(str(lifetime))
+    on_term = shlex.quote(f"echo terminated >> {log}; exit 0")
+    _record_egress_connect(
+        coreutils,
+        tmp_path / "connected",
+        connect=f"trap {on_term} TERM; echo started >> {log}; "
+        + f"sleep 2; echo finished-naturally >> {log}; false",
     )
 
     await _run_egress_probe(environment)
 
-    assert (tmp_path / "connect-lifetime").read_text(encoding="utf-8").splitlines() == [
+    assert lifetime.read_text(encoding="utf-8").splitlines() == [
         "started",
         "terminated",
         "started",
         "terminated",
     ]
     assert [stream.returncode for stream in pod.streams] == [0, 0]
+
+
+@pytest.mark.parametrize(
+    "before_connect", [True, False], ids=["before-connect", "after-open"]
+)
+async def test_egress_probe_keeps_connect_evidence_when_the_launcher_times_out(
+    egress: tuple[KubernetesEnvironment, _LocalPod],
+    coreutils: _CoreutilsOnPath,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    before_connect: bool,
+) -> None:
+    environment, pod = egress
+    coreutils.install("timeout")
+    monkeypatch.setattr("harbor_kubernetes.environment._EGRESS_CONNECT_TIMEOUT_SEC", 1)
+    connected = tmp_path / "connected"
+    _record_egress_connect(coreutils, connected)
+    finished = tmp_path / "launcher-finished"
+    remote_command = environment.remote_command
+
+    def slow_launcher(
+        command: str, *, cwd: str | None, env: dict[str, str], user: str
+    ) -> str:
+        launch = remote_command(command, cwd=cwd, env=env, user=user)
+        if before_connect:
+            return f"sleep 3; {launch}"
+        return f"{launch}; sleep 3; : > {shlex.quote(str(finished))}"
+
+    monkeypatch.setattr(environment, "remote_command", slow_launcher)
+    if before_connect:
+        environment.POLICY_CONVERGE_TIMEOUT_SEC = 0.0
+        with pytest.raises(
+            RuntimeError,
+            match="Egress probe did not report valid connection evidence",
+        ):
+            await _run_egress_probe(environment)
+        assert not connected.exists()
+        assert [stream.returncode for stream in pod.streams] == [125]
+    else:
+        await _assert_egress_probe_reports_open(egress)
+        assert connected.is_file()
+        assert not finished.exists()
+
+
+@pytest.mark.parametrize(
+    ("evidence", "stalls"),
+    [
+        ("CLOSED", False),
+        ("ATTEMPT:", False),
+        ("ATTEMPT:ATTEMPT:CLOSED", True),
+        ("ATTEMPT:CLOSED\n", False),
+    ],
+    ids=[
+        "result-only",
+        "attempt-only",
+        "duplicate-attempt-on-timeout",
+        "trailing-data",
+    ],
+)
+async def test_egress_probe_rejects_malformed_connect_evidence(
+    egress: tuple[KubernetesEnvironment, _LocalPod],
+    coreutils: _CoreutilsOnPath,
+    monkeypatch: pytest.MonkeyPatch,
+    evidence: str,
+    stalls: bool,
+) -> None:
+    environment, pod = egress
+    environment.POLICY_CONVERGE_TIMEOUT_SEC = 0.0
+    coreutils.install("timeout")
+    monkeypatch.setattr("harbor_kubernetes.environment._EGRESS_CONNECT_TIMEOUT_SEC", 1)
+    _test_executable(
+        coreutils.bin / "bash",
+        f"#!/bin/sh\nprintf '%s' {shlex.quote(evidence)} >&3\n"
+        + ("sleep 3\n" if stalls else ""),
+    )
+
+    with pytest.raises(
+        RuntimeError, match="Egress probe did not report valid connection evidence"
+    ):
+        await _run_egress_probe(environment)
+    assert [stream.returncode for stream in pod.streams] == [125]
 
 
 @pytest.mark.parametrize(
@@ -983,7 +1066,7 @@ async def test_egress_probe_does_not_treat_a_launcher_exit_as_closed(
     coreutils.install("timeout")
     _test_executable(
         coreutils.bin / "bash",
-        f"#!/bin/sh\necho CLOSED\necho 'launcher failed' >&2\nexit {exit_code}\n",
+        f"#!/bin/sh\nprintf 'ATTEMPT:CLOSED'\necho 'launcher failed' >&2\nexit {exit_code}\n",
     )
 
     with pytest.raises(
@@ -992,6 +1075,8 @@ async def test_egress_probe_does_not_treat_a_launcher_exit_as_closed(
         await _run_egress_probe(environment)
     assert "launcher failed" in str(error.value)
     assert "CLOSED" not in str(error.value)
+    if exit_code == 124:
+        assert "Egress probe launcher exited 124" in str(error.value)
 
 
 @pytest.mark.parametrize("status", [23, 124], ids=["exit-23", "exit-124"])

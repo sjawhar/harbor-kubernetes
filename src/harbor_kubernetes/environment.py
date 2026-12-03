@@ -1250,8 +1250,9 @@ class KubernetesEnvironment(BaseEnvironment):
     def _egress_probe_command(self, target: str, timeout_sec: int) -> str:
         address = shlex.quote(f"/dev/tcp/{target}/{DNS_PORT}")
         probe = self.remote_command(
-            f"if {{ : <{address}; }} 2>/dev/null; then echo OPEN >&3; "
-            + "else echo CLOSED >&3; fi",
+            "printf 'ATTEMPT:' >&3 && "
+            + f"if {{ : <{address}; }} 2>/dev/null; then printf OPEN >&3; "
+            + "else printf CLOSED >&3; fi",
             cwd=self.task_env_config.workdir,
             env=self._merge_env(None),
             user="root",
@@ -1268,17 +1269,24 @@ fi
 exit "$status"
 """
         # The inner timer must signal the whole group, including the hook's Bash.
-        # Use fd 3 for the connection result so launcher stdout cannot report CLOSED.
+        # Use fd 3 for connection evidence, separate from the launcher's stdout.
+        # Append a terminator so command substitution cannot hide trailing newlines.
         report = f"""\
 result=$(
     "$1" -k {TIMEOUT_KILL_AFTER_SEC} {_EGRESS_CONNECT_TIMEOUT_SEC} \\
         sh -c {shlex.quote(attempt)} 3>&1 >/dev/null
+    status=$?
+    printf .
+    exit "$status"
 )
 status=$?
 case "$status:$result" in
-    0:OPEN|0:CLOSED) echo "$result" ;;
-    0:*) echo 'Egress probe launcher did not report a connection result' >&2; exit 125 ;;
-    {TIMEOUT_EXIT_CODE}:*) echo CLOSED ;;
+    0:ATTEMPT:OPEN.|{TIMEOUT_EXIT_CODE}:ATTEMPT:OPEN.) echo OPEN ;;
+    0:ATTEMPT:CLOSED.|{TIMEOUT_EXIT_CODE}:ATTEMPT:CLOSED.|{TIMEOUT_EXIT_CODE}:ATTEMPT:.)
+        echo CLOSED ;;
+    0:*|{TIMEOUT_EXIT_CODE}:*)
+        echo 'Egress probe did not report valid connection evidence' >&2
+        exit 125 ;;
     *) exit "$status" ;;
 esac
 """
