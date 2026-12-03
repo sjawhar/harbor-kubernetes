@@ -627,7 +627,7 @@ exec "$3" -c "$5"
         "task-user",
         "-s",
         "/bin/bash",
-        "--session-command" if timeout == _LONG_SEC else "-c",
+        "--session-command",
     ]
     calls = coreutils.operations()
     gnutimeout, gnudd, gnustat = (
@@ -808,19 +808,21 @@ def test_egress_probe_rejects_non_gnu_prefixed_timeout(
     _assert_probe_requires_gnu_timeout(coreutils, tmp_path / "connected")
 
 
+@pytest.mark.parametrize("status", [23, 124], ids=["exit-23", "exit-124"])
 @pytest.mark.parametrize("timeout", [5, _LONG_SEC], ids=["attached", "detached"])
 async def test_exec_prefers_gnu_defaults_and_preserves_the_result(
     detached: tuple[KubernetesEnvironment, _LocalPod],
     coreutils: _CoreutilsOnPath,
     timeout: int,
+    status: int,
 ) -> None:
     environment, pod = detached
     pod.allow_attached = True
     coreutils.install_with_gnu_fallbacks(default_banner=_GNU_BANNER)
     result = await environment.exec(
-        "printf out; printf err >&2; exit 23", timeout_sec=timeout
+        f"printf out; printf err >&2; exit {status}", timeout_sec=timeout
     )
-    assert (result.stdout, result.stderr, result.return_code) == ("out", "err", 23)
+    assert (result.stdout, result.stderr, result.return_code) == ("out", "err", status)
     names = _COREUTILS if timeout == _LONG_SEC else ("timeout",)
     assert {path for path, _ in coreutils.operations()} == {
         str(coreutils.bin / name) for name in names
@@ -1345,10 +1347,14 @@ async def test_detached_exec_retires_the_lease_without_waiting_for_ttl(
     _assert_permit_removed(pod)
 
 
+def _stubborn_child_command(ready: Path, term: Path) -> str:
+    return shlex.join([sys.executable, "-c", _STUBBORN_CHILD, str(ready), str(term)])
+
+
 @pytest.fixture
 def stubborn_child(tmp_path: Path) -> Iterator[tuple[str, Path, Path]]:
     ready, term = tmp_path / "child-pid", tmp_path / "child-saw-term"
-    child = shlex.join([sys.executable, "-c", _STUBBORN_CHILD, str(ready), str(term)])
+    child = _stubborn_child_command(ready, term)
     try:
         yield f'{child} & wait "$!"', ready, term
     finally:
@@ -1372,6 +1378,158 @@ def _assert_child_terminated(ready: Path, term: Path, pod: _LocalPod) -> None:
     )
     assert _SIGNAL in pod.stages and _CLEANUP in pod.stages
     assert pod.state is not None and not pod.state.exists()
+
+
+_SHORT_GNU_TIMEOUT_SEC = 1.5
+
+
+def _command_start_time(path: Path) -> str:
+    clock = shlex.join([sys.executable, "-c", "import time; print(time.monotonic())"])
+    return f"{clock} > {shlex.quote(str(path))}"
+
+
+@pytest.fixture
+def short_command_timeout(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Exercise real GNU timers with a grace longer than the prompt-return bound.
+    # Mimic su exiting on TERM before a task process that ignores TERM.
+    timeout = shlex.quote(_host_gnu_path("timeout"))
+    _test_executable(
+        tmp_path / "timeout",
+        "#!/bin/sh\n"
+        + 'if [ "$1" = -k ]; then\n'
+        + "    shift 3\n"
+        + f'    exec {timeout} -k 2.5 {_SHORT_GNU_TIMEOUT_SEC} "$@"\n'
+        + "fi\n"
+        + f'exec {timeout} "$@"\n',
+    )
+    _test_executable(
+        tmp_path / "su",
+        """#!/bin/sh
+if [ "$*" = "--session-command=: --help" ]; then
+    printf '%s\\n' --session-command
+    exit 0
+fi
+[ "$1" = nobody ] && [ "$2" = -s ] && [ "$3" = /bin/bash ] || exit 1
+[ "$#" -eq 5 ] && [ "$4" = --session-command ] || exit 1
+trap 'exit 143' TERM
+"$3" -c "$5" &
+wait "$!"
+""",
+    )
+    monkeypatch.setenv("PATH", f"{tmp_path}{os.pathsep}{os.environ['PATH']}")
+
+
+@pytest.mark.usefixtures("short_command_timeout")
+@pytest.mark.parametrize("timeout", [5, _LONG_SEC], ids=["attached", "detached"])
+@pytest.mark.parametrize("user", [0, "nobody"], ids=["root", "task-user"])
+@pytest.mark.parametrize(
+    "child_ignores_term", [True, False], ids=["mixed-term", "all-responsive"]
+)
+async def test_exec_watchdog_waits_only_for_live_processes_after_term(
+    detached: tuple[KubernetesEnvironment, _LocalPod],
+    stubborn_child: tuple[str, Path, Path],
+    tmp_path: Path,
+    timeout: int,
+    user: int | str,
+    child_ignores_term: bool,
+) -> None:
+    environment, pod = detached
+    pod.allow_attached = True
+    _, ready, term = stubborn_child
+    parent_pid = tmp_path / "task-shell-pid"
+    parent_term = tmp_path / "task-shell-saw-term"
+    command_started = tmp_path / "task-started-at"
+    handler = f": > {shlex.quote(str(parent_term))}; exit 0"
+    if child_ignores_term:
+        child = _stubborn_child_command(ready, term)
+    else:
+        child = shlex.join(
+            [
+                "bash",
+                "-c",
+                """printf '%s\\n' "$$" > "$1"; exec sleep 30""",
+                "child",
+                str(ready),
+            ]
+        )
+    command = (
+        "exec </dev/null >/dev/null 2>&1; "
+        + f"trap {shlex.quote(handler)} TERM; "
+        + f"{_command_start_time(command_started)}; "
+        + f'printf "%s\\n" "$$" > {shlex.quote(str(parent_pid))}; '
+        + f'{child} & wait "$!"'
+    )
+    result = await environment.exec(command, user=user, timeout_sec=timeout)
+    elapsed = time.monotonic() - float(command_started.read_text(encoding="ascii"))
+    assert parent_term.exists(), "the task shell did not handle TERM"
+    pids = [int(path.read_text(encoding="ascii")) for path in (parent_pid, ready)]
+    async with asyncio.timeout(1):
+        while any(_running(pid) for pid in pids):
+            await asyncio.sleep(0.01)
+    assert _SIGNAL not in pod.stages, (
+        "GNU timeout must clean up without a runner signal"
+    )
+    if child_ignores_term:
+        assert term.exists()
+        assert result.return_code == 137, result.stderr
+    else:
+        assert result.return_code == 124, result.stderr
+        assert elapsed < _SHORT_GNU_TIMEOUT_SEC + 2, f"returned after {elapsed:.2f}s"
+
+
+@pytest.mark.usefixtures("short_command_timeout")
+@pytest.mark.parametrize(
+    ("timeout", "user", "finish", "code"),
+    [
+        (5, 0, "exit 0", 0),
+        (_LONG_SEC, 0, "exit 0", 0),
+        (_LONG_SEC, "nobody", "exit 0", 0),
+        (None, "nobody", "exit 0", 0),
+        (_LONG_SEC, "nobody", "exit 124", 124),
+        (_LONG_SEC, "nobody", 'kill -TERM "$$"', 143),
+    ],
+    ids=[
+        "root-attached",
+        "root-detached",
+        "task-user-timed-exit",
+        "task-user-untimed-exit",
+        "task-user-exit-124",
+        "task-user-self-term",
+    ],
+)
+async def test_normal_exec_returns_promptly_and_keeps_its_background_process(
+    detached: tuple[KubernetesEnvironment, _LocalPod],
+    stubborn_child: tuple[str, Path, Path],
+    tmp_path: Path,
+    timeout: int | None,
+    user: int | str,
+    finish: str,
+    code: int,
+) -> None:
+    environment, pod = detached
+    pod.allow_attached = True
+    _, ready, term = stubborn_child
+    child = _stubborn_child_command(ready, term)
+    ready_path = shlex.quote(str(ready))
+    command_started = tmp_path / "task-started-at"
+    command = (
+        f"{_command_start_time(command_started)}; "
+        + f"{child} </dev/null >/dev/null 2>&1 & "
+        + f"while [ ! -s {ready_path} ]; do sleep 0.02; done; {finish}"
+    )
+    result = await environment.exec(command, user=user, timeout_sec=timeout)
+    elapsed = time.monotonic() - float(command_started.read_text(encoding="ascii"))
+    pid = int(ready.read_text(encoding="ascii"))
+    assert _running(pid), "the background child died when the task completed"
+    assert result.return_code == code, result.stderr
+    assert elapsed < _SHORT_GNU_TIMEOUT_SEC, f"returned after {elapsed:.2f}s"
+    assert _SIGNAL not in pod.stages
+    if timeout != 5:
+        assert pod.state is not None and not pod.state.exists()
+        _assert_permit_removed(pod)
+    await asyncio.sleep(15)
+    assert _running(pid), "the background child died within 15s of task completion"
+    assert not term.exists()
 
 
 @pytest.mark.parametrize("removed", ["directory", "directory-and-receiver", "root"])
@@ -1934,8 +2092,9 @@ async def test_detached_exec_matches_attached_cwd_env_user_and_remote_timeout(
         ),
         8,
     )
-    expected = (f"{cwd}|{kwargs['GREETING']}|{os.getuid()}", "", 124)
-    assert (attached.stdout, attached.stderr, attached.return_code) == expected
-    assert (background.stdout, background.stderr, background.return_code) == expected
+    expected = (f"{cwd}|{kwargs['GREETING']}|{os.getuid()}", 124)
+    for result in (attached, background):
+        assert (result.stdout, result.return_code) == expected
+        assert result.stderr in ("", "Terminated\n")
     assert pod.stages.pop(0) == _ATTACHED
     _assert_read_and_cleanup(pod)

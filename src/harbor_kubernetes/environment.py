@@ -53,7 +53,7 @@ from kubernetes.config.kube_config import KUBE_CONFIG_DEFAULT_LOCATION, KubeConf
 from kubernetes.stream import ws_client
 
 from harbor_kubernetes._async_work import finish_task, run_file_work
-from harbor_kubernetes._coreutils import REQUIRE_GNU_TIMEOUT
+from harbor_kubernetes._coreutils import REQUIRE_GNU_TIMEOUT, wait_through_timeout
 from harbor_kubernetes._detached_exec import (
     ContainerIdentity,
     DetachedExec,
@@ -409,7 +409,7 @@ def _needs_user_switch(user: str | int | None) -> TypeGuard[str | int]:
     return user is not None and user not in ("root", 0)
 
 
-def _as_user_command(script: str, user: str | int | None, *, detached: bool) -> str:
+def _as_user_command(script: str, user: str | int | None, *, same_session: bool) -> str:
     if user == "":
         raise ValueError("an empty user names no account: `su ''` would be root")
     if isinstance(user, str) and user.startswith("-"):
@@ -418,8 +418,8 @@ def _as_user_command(script: str, user: str | int | None, *, detached: bool) -> 
         )
     if not _needs_user_switch(user):
         return script
-    # Keep the PAM session but leave the command in the group we can signal.
-    option = "--session-command" if detached else "-c"
+    # Keep PAM without moving the command out of the group we can signal.
+    option = "--session-command" if same_session else "-c"
     if isinstance(user, int):
         lookup = (
             f'account="$(getent passwd {user} | cut -d: -f1)" '
@@ -431,7 +431,7 @@ def _as_user_command(script: str, user: str | int | None, *, detached: bool) -> 
     else:
         lookup = ""
         account = shlex.quote(user)
-    return f"{lookup}exec su {account} -s /bin/bash {option} {shlex.quote(script)}"
+    return f"{lookup}su {account} -s /bin/bash {option} {shlex.quote(script)}"
 
 
 def _timed_out_result(timeout_sec: int | None) -> ExecResult:
@@ -1464,20 +1464,18 @@ class KubernetesEnvironment(BaseEnvironment):
                 shlex.quote(f"{name}={value}") for name, value in env.items()
             )
             script = f"env {assignments} {script}"
-        if not _needs_user_switch(user) and (user is not None or timeout_sec):
-            # A timed root command must outlive the wrapper. Under su, keep
-            # the task-user shell so it can run its own BASH_ENV EXIT trap.
+        if user in ("root", 0) and not timeout_sec:
             script = f"exec {script}"
         if cwd:
             script = f"cd {shlex.quote(cwd)} && {script}"
-        script = _as_user_command(script, user, detached=False)
-        if timeout_sec:
-            script = (
-                REQUIRE_GNU_TIMEOUT
-                + f'"$gnu_timeout" -k {TIMEOUT_KILL_AFTER_SEC} {timeout_sec} '
-                + f"sh -c {shlex.quote(script)}"
-            )
-        return script
+        script = _as_user_command(script, user, same_session=bool(timeout_sec))
+        if not timeout_sec:
+            return script
+        return (
+            REQUIRE_GNU_TIMEOUT
+            + f'"$gnu_timeout" -k {TIMEOUT_KILL_AFTER_SEC} {timeout_sec} '
+            + f"sh -c {shlex.quote(wait_through_timeout(script))}"
+        )
 
     @override
     async def exec(
@@ -1500,13 +1498,10 @@ class KubernetesEnvironment(BaseEnvironment):
             return await self._exec_attached(script, timeout_sec=timeout_sec)
 
         deadline = self._exec_deadline(timeout_sec)
-        if timeout_sec is not None and not _needs_user_switch(user):
-            script = self.remote_command(command, cwd=cwd, env=env, user=0)
-        else:
-            script = self.remote_command(command, cwd=cwd, env=env)
+        script = self.remote_command(command, cwd=cwd, env=env)
         try:
             return await self._exec_detached(
-                _as_user_command(script, user, detached=True),
+                _as_user_command(script, user, same_session=True),
                 needs_su=_needs_user_switch(user),
                 deadline=deadline,
                 timeout_sec=timeout_sec,

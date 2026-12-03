@@ -513,3 +513,71 @@ async def test_p1_agent_timeout_kills_term_ignoring_processes(
         + f"after 15s, remote exit {result.return_code}"
     )
     assert result.return_code == 137, result.stderr
+
+
+_P1_PROCESS_STATES = r"""
+for path; do
+    test -s "$path" || { echo "PID was not recorded: $path" >&2; exit 1; }
+    pid=$(cat "$path")
+    state=gone
+    if record=$(cat "/proc/$pid/stat" 2>/dev/null); then
+        case "${record##*) }" in
+            [ZX]\ *) state=zombie ;;
+            *) state=live ;;
+        esac
+    fi
+    printf '%s %s\n' "$pid" "$state"
+done
+"""
+
+
+@pytest.mark.skipif(
+    os.environ.get("HARBOR_E2E_P1_TIMEOUT") != "1",
+    reason="set HARBOR_E2E_P1_TIMEOUT=1 to run the P1 agent timeout proof",
+)
+@pytest.mark.parametrize(
+    ("timeout", "times_out"),
+    [(5, True), (_LONG_SEC, True), (_LONG_SEC, False)],
+    ids=["attached", "detached", "detached-exit-0"],
+)
+async def test_p1_agent_task_user_timeout_and_normal_exit(
+    harbor_runner_pod: tuple[KubernetesEnvironment, KubernetesApis],
+    timeout: int,
+    times_out: bool,
+) -> None:
+    environment, apis = harbor_runner_pod
+    prefix = f"/tmp/harbor-p1-nobody-{uuid4().hex}"
+    parent_pid, child_pid = f"{prefix}.parent", f"{prefix}.child"
+    child = shlex.join(["bash", "-ec", _TERM_IGNORING_CHILD, "child", child_pid])
+    finish = (
+        'wait "$!"'
+        if times_out
+        else f"until [ -s {shlex.quote(child_pid)} ]; do sleep 0.05; done; exit 0"
+    )
+    command = (
+        'id -u; exec </dev/null >/dev/null 2>&1; trap "" TERM; '
+        + f'printf "%s\\n" "$$" > {shlex.quote(parent_pid)}; '
+        + f"{child} & {finish}"
+    )
+    result = await environment.exec(command, user="nobody", timeout_sec=timeout)
+    await asyncio.sleep(15)
+    check_processes = shlex.join(
+        ["sh", "-ec", _P1_PROCESS_STATES, "check-pids", parent_pid, child_pid]
+    )
+    states = _remote(apis, environment, check_processes).splitlines()
+    print(
+        f"nobody limit={timeout}s expected_timeout={times_out}: "
+        + f"remote exit={result.return_code}, stdout={result.stdout!r}, "
+        + f"stderr={result.stderr!r}; 15s later, shell and child: {states}"
+    )
+    _, parent_state = states[0].split()
+    _, child_state = states[1].split()
+    assert parent_state in {"gone", "zombie"}, states[0]
+    if times_out:
+        assert child_state in {"gone", "zombie"}, states[1]
+        assert result.return_code in {124, 137}, result.stderr
+    else:
+        assert child_state == "live", states[1]
+        assert result.return_code == 0, result.stderr
+    nobody_uid = _remote(apis, environment, "id -u nobody").strip()
+    assert int(nobody_uid) > 0 and (result.stdout or "").strip() == nobody_uid

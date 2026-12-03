@@ -46,3 +46,41 @@ REQUIRE_GNU_TIMEOUT: Final = (
     + "    exit 127\n"
     + "}\n"
 )
+
+
+def wait_through_timeout(script: str) -> str:
+    """Keep GNU timeout waiting for live members of its group after TERM."""
+    return (
+        "received_term=\ntrap 'received_term=1' TERM\n"
+        + script
+        + r"""
+status=$?
+[ -n "$received_term" ] || exit "$status"
+
+read_process_stat() {
+    stat_line=
+    # A process name may contain newlines; the fields we need are on the last line.
+    while IFS= read -r line; do stat_line=$line; done 2>/dev/null < "$1"
+    [ -n "$stat_line" ]
+}
+live_group_member() {
+    local group="$1" session="$2" path pid
+    for path in /proc/[0-9]*/stat; do
+        pid=${path%/stat}
+        pid=${pid##*/}
+        [ "$pid" != "$$" ] && [ "$pid" != "$group" ] || continue
+        read_process_stat "$path" || continue
+        set -- ${stat_line##*) }
+        case "$1" in Z|X) continue ;; esac
+        [ "$3" = "$group" ] && [ "$4" = "$session" ] && return 0
+    done
+    return 1
+}
+if read_process_stat "/proc/$$/stat"; then
+    set -- ${stat_line##*) }
+    # GNU timeout is the group leader; neither it nor this wrapper is task work.
+    while live_group_member "$3" "$4"; do sleep 0.05; done
+fi
+exit "$status"
+"""
+    )

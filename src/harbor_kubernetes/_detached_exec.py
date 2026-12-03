@@ -22,7 +22,7 @@ from websocket import (
 )
 
 from harbor_kubernetes._async_work import run_file_work, shield_and_finish
-from harbor_kubernetes._coreutils import RESOLVE_GNU_COREUTIL
+from harbor_kubernetes._coreutils import RESOLVE_GNU_COREUTIL, wait_through_timeout
 from harbor_kubernetes.transport import (
     TIMEOUT_KILL_AFTER_SEC,
     KubernetesExecStreamClosedError,
@@ -936,7 +936,7 @@ class DetachedExec:
                     # GNU timeout becomes the existing group leader.
                     script = (
                         f"exec {shlex.quote(tools.timeout)} -k {TIMEOUT_KILL_AFTER_SEC} "
-                        + f"{timeout_sec} sh -c {shlex.quote(script)}"
+                        + f"{timeout_sec} sh -c {shlex.quote(wait_through_timeout(script))}"
                     )
                 start_end = loop.time() + self._timing.start_sec
                 start_bound = start_end if end is None else min(start_end, end)

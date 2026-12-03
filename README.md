@@ -32,8 +32,10 @@ connection and HTTP upgrade are time-bounded. Each complete WebSocket frame
 renews the read timeout, so output can take longer than one interval to arrive.
 An idle connection or an incomplete frame that takes too long still times out.
 A positive timeout of 120 seconds or less uses one attached exec.
-For a timed command that runs as root, GNU `timeout` waits for the task shell.
-This keeps the kill grace active if the task shell and its child ignore SIGTERM.
+For a timed command, its wrapper stays alive after SIGTERM while a process in
+the command's group is still running. GNU `timeout` can then send SIGKILL at
+the end of the grace period. If all processes end on SIGTERM, it returns `124`
+without waiting for the grace period to expire.
 
 Attached exec, detached exec, and the no-network DNS probe require Bash and GNU
 `timeout`. Detached exec also requires GNU `dd` with `iflag=count_bytes`, GNU
@@ -50,18 +52,16 @@ user, or environment and uses those paths throughout the exec or probe.
 If no GNU executable qualifies, the command or DNS probe fails before it starts
 and reports the missing tool.
 
-For non-root commands, both exec modes use util-linux `su` and `/bin/bash` with
-the image's PAM environment and limits. Detached non-root commands need
-`su --session-command` to stay in the command's process group. Numeric IDs need
-`getent` to look up the account name.
+For non-root commands, both exec modes use util-linux `su --session-command`
+and `/bin/bash`. This applies the image's PAM environment and limits without
+moving the command to a different process group. Numeric IDs need `getent`
+to look up the account name.
 
-On the published P1 agent image, a task shell and child running as
-`nobody` both ignored SIGTERM. With a 5-second limit for attached exec and
-a 121-second limit for detached exec, both returned exit code `124`.
-Fifteen seconds after each return, the task shell was a zombie and its
-child was still alive. Attached `su -c` put the task in a different process
-group and session from GNU `timeout`. Detached `su --session-command` kept
-the task in the same group and session as `timeout`.
+GNU `timeout` stays outside `su`, so the task user does not need access to
+the selected tool on the root `PATH`. The timeout wrapper reads Linux `/proc`
+for live group members after SIGTERM and uses `sleep` between checks.
+An ordinary exit, even an explicit `exit 124`, returns without waiting for any
+background processes and leaves them running.
 
 Detached commands store their state under `/run/harbor-kubernetes` in the main
 container. The image must provide `/run`. The directory must be writable by root
@@ -242,14 +242,16 @@ uv sync --group dev
 uv run --no-sync pytest -q --e2e-in-cluster tests/e2e/test_detach_incluster.py
 ```
 
-To check that both timeout modes kill processes that ignore SIGTERM, set
-`P1_AGENT_IMAGE` to the published P1 agent image reference by digest. In the
-same Job, run:
+To check that both timeout modes kill processes that ignore SIGTERM as root
+and as `nobody`, and that a normal detached exit leaves its background child
+alive, set `P1_AGENT_IMAGE` to the published P1 agent image reference by digest.
+In the same Job, run:
 
 ```bash
 HARBOR_E2E_IMAGE="$P1_AGENT_IMAGE" HARBOR_E2E_P1_TIMEOUT=1 \
-  uv run --no-sync pytest -q --e2e-in-cluster \
-  tests/e2e/test_detach_incluster.py::test_p1_agent_timeout_kills_term_ignoring_processes
+  uv run --no-sync pytest -q -s --e2e-in-cluster \
+  tests/e2e/test_detach_incluster.py::test_p1_agent_timeout_kills_term_ignoring_processes \
+  tests/e2e/test_detach_incluster.py::test_p1_agent_task_user_timeout_and_normal_exit
 ```
 
 ## Development
