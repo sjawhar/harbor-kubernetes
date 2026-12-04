@@ -28,6 +28,7 @@ from harbor.environments.base import ExecResult
 from kubernetes import client as k8s_client
 from websocket import WebSocketConnectionClosedException, WebSocketTimeoutException
 
+from harbor_kubernetes import _detached_exec
 from harbor_kubernetes._detached_exec import (
     _STAT_FAILED,  # pyright: ignore[reportPrivateUsage]
     _STATE_MISSING,  # pyright: ignore[reportPrivateUsage]
@@ -738,6 +739,61 @@ async def test_detached_exec_retries_start_after_revocation_takes_permit(
     assert marker.read_text(encoding="utf-8") == "started\n"
     assert len(revoked) == 1 and revoked[0]
     assert pod.stages.count(_CANCEL) == 1
+    _assert_read_and_cleanup(pod, prepares=2, starts=2)
+
+
+@pytest.mark.parametrize("moment", ["before-cd", "before-lock"])
+async def test_detached_exec_keeps_revocation_proof_when_late_start_removes_its_directory(
+    detached: tuple[KubernetesEnvironment, _LocalPod],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    moment: str,
+) -> None:
+    """A held start races the revocation for the permit and loses.
+
+    The late start made the command directory before the revocation took the
+    permit. When its own rename then fails, it removes that directory, and the
+    removal can land after the revocation's directory test and before its cd
+    or its lock. The revocation still took the permit, so the try is a proven
+    non-start and must be tried again.
+    """
+    environment, pod = detached
+    environment.DETACHED_START_TIMEOUT_SEC = 1.0
+    error = WebSocketTimeoutException("start upgrade timed out")
+    pod.defer_stage = _START
+    pod.faults[_START] = error
+    marker = tmp_path / "start-count"
+    once = shlex.quote(str(tmp_path / "late-start-raced"))
+    builtin = {"before-cd": "cd", "before-lock": "umask"}[moment]
+    # Only the first revocation meets the late start; a repeat runs unchanged.
+    interleaving = (
+        f"if [ ! -e {once} ]; then\n"
+        f"    : > {once}\n"
+        '    mkdir -m 700 -- "$1"\n'
+        f'    {builtin}() {{ rm -rf -- "$directory"; command {builtin} "$@"; }}\n'
+        "fi\n"
+    )
+    monkeypatch.setattr(
+        "harbor_kubernetes._detached_exec._REVOKE_UNCONFIRMED",
+        interleaving + _detached_exec._REVOKE_UNCONFIRMED,  # pyright: ignore[reportPrivateUsage]
+    )
+
+    def before_open_start() -> None:
+        if len(pod.prepare_paths) == 1:
+            return
+        assert pod.deferred_argv is not None
+        late = subprocess.run(
+            pod.deferred_argv, capture_output=True, check=False, timeout=3
+        )
+        assert late.returncode == 46, late.stderr
+        assert not marker.exists()
+
+    pod.before_open_start = before_open_start
+    result = await environment.exec(
+        f"echo started >> {shlex.quote(str(marker))}; printf complete"
+    )
+    assert (result.stdout, result.stderr, result.return_code) == ("complete", "", 0)
+    assert marker.read_text(encoding="utf-8") == "started\n"
     _assert_read_and_cleanup(pod, prepares=2, starts=2)
 
 
