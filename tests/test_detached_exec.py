@@ -797,6 +797,48 @@ async def test_detached_exec_keeps_revocation_proof_when_late_start_removes_its_
     _assert_read_and_cleanup(pod, prepares=2, starts=2)
 
 
+@pytest.mark.parametrize("moment", ["before-cd", "before-lock"])
+async def test_detached_exec_removes_revoked_attempt_state_when_late_start_removes_its_directory(
+    detached: tuple[KubernetesEnvironment, _LocalPod],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    moment: str,
+) -> None:
+    """A held start loses the permit, and the cleanup of its try meets it.
+
+    After the receipt, the client removes the abandoned try's state. The late
+    start made the command directory before it lost the permit, and it removes
+    that directory when its rename fails. The removal can land after the
+    cleanup's directory test and before its cd or its lock. The cleanup must
+    still remove the revoked permit of that try.
+    """
+    environment, pod = detached
+    environment.DETACHED_START_TIMEOUT_SEC = 1.0
+    pod.defer_stage = _START
+    pod.faults[_START] = WebSocketTimeoutException("start upgrade timed out")
+    marker = tmp_path / "start-count"
+    once = shlex.quote(str(tmp_path / "late-start-raced"))
+    builtin = {"before-cd": "cd", "before-lock": "umask"}[moment]
+    # Only the cleanup of the abandoned try meets the late start.
+    interleaving = (
+        f"if [ ! -e {once} ]; then\n"
+        f"    : > {once}\n"
+        '    mkdir -m 700 -- "$1"\n'
+        f'    {builtin}() {{ rm -rf -- "$directory"; command {builtin} "$@"; }}\n'
+        "fi\n"
+    )
+    monkeypatch.setattr(
+        "harbor_kubernetes._detached_exec._CLEANUP",
+        interleaving + _detached_exec._CLEANUP,  # pyright: ignore[reportPrivateUsage]
+    )
+    result = await environment.exec(
+        f"echo started >> {shlex.quote(str(marker))}; printf complete"
+    )
+    assert (result.stdout, result.stderr, result.return_code) == ("complete", "", 0)
+    assert marker.read_text(encoding="utf-8") == "started\n"
+    _assert_read_and_cleanup(pod, prepares=2, starts=2)
+
+
 async def test_detached_exec_rereads_revocation_proof_after_lost_reply(
     detached: tuple[KubernetesEnvironment, _LocalPod], tmp_path: Path
 ) -> None:
