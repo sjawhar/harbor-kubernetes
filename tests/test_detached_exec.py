@@ -8,6 +8,7 @@ import os
 import shlex
 import shutil
 import signal
+import ssl
 import stat
 import subprocess
 import sys
@@ -116,7 +117,6 @@ class _LocalPod(FakeCluster):
         self.partial_read_fault: Exception | None = None
         self.replace_after_read: str | None = None
         self.prepare_paths: list[Path] = []
-        self.state: Path | None = None
         self.read_modes: list[int] = []
         self.allow_attached = False
         self.on_first_status: Callable[[], object] | None = None
@@ -130,6 +130,10 @@ class _LocalPod(FakeCluster):
         self.replacement_exec_code: int | None = None
         self.replace_after_start: str | None = None
         self.identity_change: str | None = None
+
+    @property
+    def state(self) -> Path | None:
+        return self.prepare_paths[-1] if self.prepare_paths else None
 
     @override
     def read_namespaced_pod(
@@ -184,10 +188,10 @@ class _LocalPod(FakeCluster):
                         "each prepare must receive a fresh command directory"
                     )
                     self.prepare_paths.append(state)
-                    self.state = state
-                assert self.state == state, (
-                    "all later stages must address the latest command directory"
-                )
+                else:
+                    assert self.state == state, (
+                        "all later stages must address the latest command directory"
+                    )
                 if stage == self.route_stage_to_replacement:
                     assert self.identity_change is None
                     self.identity_change = "container"
@@ -251,13 +255,10 @@ class _LocalPod(FakeCluster):
                 self.identity_change = self.replace_after_prepare
                 if self.after_prepare is not None:
                     self.after_prepare()
-                if fault is not None:
-                    fail(fault)
-            if stage == _START:
-                if self.replace_after_start is not None:
-                    self.identity_change = self.replace_after_start
-                if fault is not None:
-                    fail(fault)
+            elif stage == _START and self.replace_after_start is not None:
+                self.identity_change = self.replace_after_start
+            if fault is not None:
+                fail(fault)
             if stage == _STATUS and done.stdout.endswith(b"\nrunning\n"):
                 if self.on_running is not None:
                     running, self.on_running = self.on_running, None
@@ -411,6 +412,28 @@ async def test_detached_exec_retries_prepare_after_opener_timeout(
     _assert_read_and_cleanup(pod, prepares=2)
 
 
+async def test_detached_exec_does_not_retry_a_certificate_verification_error(
+    detached: tuple[KubernetesEnvironment, _LocalPod],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    environment, pod = detached
+    error = ssl.SSLCertVerificationError("private certificate detail")
+
+    def fail_open() -> None:
+        raise error
+
+    pod.before_open_prepare = fail_open
+    with pytest.raises(ssl.SSLCertVerificationError) as rejected:
+        await asyncio.wait_for(environment.exec("exit 99"), 5)
+
+    assert rejected.value is error
+    assert pod.stages.count(_PREPARE) == 1
+    assert _START not in pod.stages
+    assert "attempt 1 failed" in caplog.text
+    assert "cause: SSLCertVerificationError" in caplog.text
+    assert "private certificate detail" not in caplog.text
+
+
 @pytest.mark.parametrize("replaced", [False, True], ids=["same-container", "replaced"])
 async def test_detached_exec_retries_a_lost_prepare_reply_with_a_fresh_permit(
     detached: tuple[KubernetesEnvironment, _LocalPod], tmp_path: Path, replaced: bool
@@ -500,6 +523,7 @@ async def test_detached_exec_reports_unknown_when_status_times_out_after_start(
 ) -> None:
     environment, pod = detached
     environment.DETACHED_START_TIMEOUT_SEC = 1.0
+    environment.DETACHED_POLL_INTERVAL_SEC = 0.25
     marker = tmp_path / "start-count"
     error = WebSocketTimeoutException("status response timed out")
     pod.status_fault = error

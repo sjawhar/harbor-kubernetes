@@ -35,11 +35,12 @@ changed. Each attempt uses a fresh launch permit, and unused permits expire.
 
 The runner never sends start twice. After start, a lost exec connection does
 not stop the command. The runner reconnects to check its status and read its
-output. If status reads time out before the runner sees the start mark, it
-reports that execution is unknown. The connection and HTTP upgrade are
-time-bounded. Each complete WebSocket frame renews the read timeout, so
-output can take longer than one interval to arrive. An idle connection or an
-incomplete frame that takes too long still times out.
+output. The runner retries a timed-out status read. It reports that execution
+is unknown if the start confirmation deadline expires before it sees the start
+mark. The connection and HTTP upgrade are time-bounded. Each complete WebSocket
+frame renews the read timeout, so output can take longer than one interval to
+arrive. An idle connection or an incomplete frame that takes too long still
+times out.
 A positive timeout of 120 seconds or less uses one attached exec.
 
 For timed commands with process-group cleanup, the launcher reads a monotonic

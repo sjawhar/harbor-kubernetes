@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import shlex
+import ssl
 import tempfile
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
@@ -696,7 +697,9 @@ class DetachedExec:
                     error.status, int
                 ):
                     cause += f" (HTTP {error.status})"
-                if not _is_transient(error):
+                if isinstance(error, ssl.SSLCertVerificationError) or not _is_transient(
+                    error
+                ):
                     self._log_prepare_attempt(command_id, attempt, "failed", cause)
                     raise
                 if attempt > len(_PREPARE_BACKOFF_SEC):
