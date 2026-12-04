@@ -562,6 +562,7 @@ class KubernetesEnvironment(BaseEnvironment):
     DETACHED_KILL_GRACE_SEC: float = 1.0
     DETACHED_PERMIT_TTL_SEC: float = 30.0
     DETACHED_OUTAGE_TIMEOUT_SEC: float = 120.0
+    DETACHED_MAX_TRIES: int = 4
     DETACHED_RETRY_BACKOFF_SEC: float = 0.5
     DETACHED_RETRY_MAX_BACKOFF_SEC: float = 5.0
     EXEC_CLIENT_SLACK_SEC: float = 15.0
@@ -1449,6 +1450,7 @@ esac
             outage_sec=self.DETACHED_OUTAGE_TIMEOUT_SEC,
             backoff_sec=self.DETACHED_RETRY_BACKOFF_SEC,
             max_backoff_sec=self.DETACHED_RETRY_MAX_BACKOFF_SEC,
+            max_tries=self.DETACHED_MAX_TRIES,
         )
         detached = DetachedExec(
             self._run,

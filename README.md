@@ -26,21 +26,27 @@ opening, the stream that opens later is closed the same way, even after the even
 has ended.
 
 Commands with no timeout (including `timeout_sec=0`) or a timeout over 120 seconds
-run detached in the main container. Before it sends start, the runner retries
-transient failures opening the prepare stream or reading its reply. It makes
-at most three attempts, with short, increasing waits between them. Each
-attempt has a five-second limit by default and respects the caller's deadline.
-Before retrying, the runner checks that the pod and main container haven't
-changed. Each attempt uses a fresh launch permit, and unused permits expire.
+run detached in the main container. The runner retries transient failures in
+the pod identity reads or in prepare before it sends start. If no start mark
+arrives by the start deadline, it retries only if revocation took that attempt's
+launch permit before start could take it. Revocation moves the permit to a private
+path, so another revocation can report the same move if the first reply is lost.
+A missing permit or missing state does not prove that the command did not run.
+If the runner cannot prove that, it does not retry and reports that execution
+is unknown.
 
-The runner never sends start twice. After start, a lost exec connection does
-not stop the command. The runner reconnects to check its status and read its
-output. The runner retries a timed-out status read. It reports that execution
-is unknown if the start confirmation deadline expires before it sees the start
-mark. The connection and HTTP upgrade are time-bounded. Each complete WebSocket
-frame renews the read timeout, so output can take longer than one interval to
-arrive. An idle connection or an incomplete frame that takes too long still
-times out.
+The runner makes at most four attempts with increasing waits, starting at
+half a second. All attempts share the caller's deadline and must use the
+same pod and container once identified. Each attempt gets a fresh state path
+and a single-use permit. The runner removes the old attempt's state when it
+can, and any unused permit expires. It logs each failed attempt with its
+number, cause, and time. Prepare has a five-second limit by default.
+
+After start, a lost exec connection does not stop the command. The runner
+reconnects to check its status and read its output. The connection and HTTP
+upgrade are time-bounded. Each complete WebSocket frame renews the read
+timeout, so output can take longer than one interval to arrive. An idle
+connection or an incomplete frame that takes too long still times out.
 A positive timeout of 120 seconds or less uses one attached exec.
 
 For timed commands with process-group cleanup, the launcher reads a monotonic

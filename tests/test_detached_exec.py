@@ -108,6 +108,8 @@ class _LocalPod(FakeCluster):
         self.injected: list[str] = []
         self.faults: dict[str, Exception] = {}
         self.before_open_prepare: Callable[[], None] | None = None
+        self.before_open_start: Callable[[], None] | None = None
+        self.after_cancel: Callable[[Path, int, bytes], None] | None = None
         self.status_fault: Exception | None = None
         self.running_poll_faults: deque[Exception] = deque()
         self.on_running: Callable[[], object] | None = None
@@ -207,6 +209,8 @@ class _LocalPod(FakeCluster):
         self.attempts.append(attempt_timeout_sec)
         if stage == _PREPARE and self.before_open_prepare is not None:
             self.before_open_prepare()
+        if stage == _START and self.before_open_start is not None:
+            self.before_open_start()
 
         def fail(error: Exception) -> None:
             self.injected.append(stage)
@@ -217,6 +221,7 @@ class _LocalPod(FakeCluster):
                 raise AssertionError("a long command opened an attached stream")
             fault = self.faults.pop(stage, None)
             if stage == self.defer_stage:
+                self.defer_stage = None
                 self.deferred_argv = argv
                 if self.on_deferred is not None:
                     self.on_deferred()
@@ -235,7 +240,7 @@ class _LocalPod(FakeCluster):
                 fail(self.running_poll_faults.popleft())
             if stage == _STATUS and self.status_fault is not None:
                 fail(self.status_fault)
-            if fault is not None and stage not in (_PREPARE, _START):
+            if fault is not None and stage not in (_PREPARE, _START, _CANCEL):
                 fail(fault)
             if stage == _STATUS and self.release is not None:
                 self.release()
@@ -257,6 +262,9 @@ class _LocalPod(FakeCluster):
                     self.after_prepare()
             elif stage == _START and self.replace_after_start is not None:
                 self.identity_change = self.replace_after_start
+            elif stage == _CANCEL and self.after_cancel is not None:
+                assert state is not None
+                self.after_cancel(state, done.returncode, done.stdout)
             if fault is not None:
                 fail(fault)
             if stage == _STATUS and done.stdout.endswith(b"\nrunning\n"):
@@ -297,19 +305,21 @@ def _wait_for_file(path: Path, seconds: float = 3) -> None:
 
 
 def _assert_permit_removed(pod: _LocalPod) -> None:
-    assert pod.state is not None
-    assert not pod.state.with_suffix(".permit").exists()
-    assert not pod.state.with_suffix(".receiver").exists()
+    assert pod.prepare_paths
+    for state in pod.prepare_paths:
+        for suffix in (".permit", ".receiver", ".revoked"):
+            assert not state.with_suffix(suffix).exists()
 
 
-def _assert_read_and_cleanup(pod: _LocalPod, *, prepares: int = 1) -> None:
-    assert pod.stages.count(_START) == 1
+def _assert_read_and_cleanup(
+    pod: _LocalPod, *, prepares: int = 1, starts: int = 1
+) -> None:
+    assert pod.stages.count(_START) == starts
     assert pod.stages.count(_PREPARE) == prepares
-    assert pod.stages[: prepares + 1] == [_PREPARE] * prepares + [_START]
+    assert pod.stages[0] == _PREPARE
     assert _ATTACHED not in pod.stages
-    assert (
-        pod.stages.index(_STATUS) < pod.stages.index(_READ) < pod.stages.index(_CLEANUP)
-    )
+    assert pod.stages.index(_STATUS) < pod.stages.index(_READ)
+    assert pod.stages[-1] == _CLEANUP
     assert pod.read_modes and set(pod.read_modes) == {0o700}
     assert pod.detached_runtime_dir is not None
     root = pod.detached_runtime_dir / Path(STATE_ROOT).name
@@ -401,13 +411,18 @@ async def test_detached_exec_retries_prepare_after_opener_timeout(
         release.set()
 
     assert (result.stdout, result.stderr, result.return_code) == ("complete", "", 0)
-    attempt_bounds = pod.attempts[:2]
+    attempt_bounds = [
+        bound
+        for stage, bound in zip(pod.stages, pod.attempts, strict=True)
+        if stage == _PREPARE
+    ]
     assert all(
         bound is not None and 0 < bound <= _ATTEMPT_SEC for bound in attempt_bounds
     )
     assert "attempt 1 retrying" in caplog.text
     assert ("TimeoutError" if stall else "WebSocketTimeoutException") in caplog.text
     assert "attempt 2 prepared" in caplog.text
+    assert pod.stages[:4] == [_PREPARE, _CLEANUP, _PREPARE, _START]
     assert "fake-credential" not in caplog.text
     _assert_read_and_cleanup(pod, prepares=2)
 
@@ -453,6 +468,13 @@ async def test_detached_exec_retries_a_lost_prepare_reply_with_a_fresh_permit(
         pod.after_prepare = None
 
     pod.after_prepare = verify_first_permit
+
+    def verify_first_permit_removed_before_retry() -> None:
+        if len(pod.prepare_paths) == 2:
+            first = pod.prepare_paths[0]
+            assert not first.with_suffix(".permit").exists()
+
+    pod.before_open_prepare = verify_first_permit_removed_before_retry
     if replaced:
         with pytest.raises(KubernetesPodGoneError, match="was replaced"):
             await asyncio.wait_for(environment.exec(command), 5)
@@ -468,6 +490,37 @@ async def test_detached_exec_retries_a_lost_prepare_reply_with_a_fresh_permit(
     async with asyncio.timeout(5):
         while abandoned.exists():
             await asyncio.sleep(0.02)
+
+
+async def test_detached_exec_late_prepare_uses_only_its_own_expiring_permit(
+    detached: tuple[KubernetesEnvironment, _LocalPod], tmp_path: Path
+) -> None:
+    environment, pod = detached
+    environment.DETACHED_PERMIT_TTL_SEC = 1.5
+    pod.defer_stage = _PREPARE
+    marker = tmp_path / "start-count"
+
+    def release_old_prepare() -> None:
+        old, current = pod.prepare_paths
+        assert pod.deferred_argv is not None
+        late = subprocess.run(
+            pod.deferred_argv, capture_output=True, check=False, timeout=3
+        )
+        assert late.returncode == 0, late.stderr
+        assert old.with_suffix(".permit").is_dir()
+        assert current.with_suffix(".permit").is_dir()
+
+    pod.after_prepare = release_old_prepare
+    result = await environment.exec(
+        f"echo started >> {shlex.quote(str(marker))}; printf complete"
+    )
+    assert (result.stdout, result.stderr, result.return_code) == ("complete", "", 0)
+    assert marker.read_text(encoding="utf-8") == "started\n"
+    old_permit = pod.prepare_paths[0].with_suffix(".permit")
+    async with asyncio.timeout(3):
+        while old_permit.exists():
+            await asyncio.sleep(0.02)
+    _assert_read_and_cleanup(pod, prepares=2)
 
 
 @pytest.mark.parametrize("status", [503, 403], ids=["exhausted", "permanent"])
@@ -488,22 +541,25 @@ async def test_detached_exec_bounds_prepare_failures_without_starting(
     before = time.time()
     command = f"touch {shlex.quote(str(marker))}"
     if status == 503:
-        with pytest.raises(RuntimeError, match=r"3 tries.*503") as failure:
+        with pytest.raises(RuntimeError, match=r"4 tries.*503") as failure:
             await asyncio.wait_for(environment.exec(command), 5)
         assert failure.value.__cause__ is error
         assert "fake-secret" not in str(failure.value)
-        outcomes = ["retrying", "retrying", "exhausted"]
+        outcomes = ["retrying", "retrying", "retrying", "exhausted"]
     else:
         with pytest.raises(k8s_client.ApiException) as rejected:
             await asyncio.wait_for(environment.exec(command), 5)
         assert rejected.value is error
         outcomes = ["failed"]
 
-    assert pod.stages == [_PREPARE] * len(outcomes) + [_CLEANUP]
+    assert pod.stages == [_PREPARE, _CLEANUP] * len(outcomes)
     assert not marker.exists()
     _assert_permit_removed(pod)
     records = [
-        record for record in caplog.records if "prepare attempt" in record.getMessage()
+        record
+        for record in caplog.records
+        if record.name == "harbor_kubernetes._detached_exec"
+        and "Detached exec attempt" in record.getMessage()
     ]
     assert len(records) == len(outcomes)
     after = time.time()
@@ -518,26 +574,40 @@ async def test_detached_exec_bounds_prepare_failures_without_starting(
     assert "fake-secret" not in caplog.text
 
 
+@pytest.mark.parametrize(
+    "delete_state", [False, True], ids=["state-intact", "state-deleted"]
+)
 async def test_detached_exec_reports_unknown_when_status_times_out_after_start(
-    detached: tuple[KubernetesEnvironment, _LocalPod], tmp_path: Path
+    detached: tuple[KubernetesEnvironment, _LocalPod],
+    tmp_path: Path,
+    delete_state: bool,
 ) -> None:
     environment, pod = detached
     environment.DETACHED_START_TIMEOUT_SEC = 1.0
+    environment.DETACHED_MAX_TRIES = 2
     environment.DETACHED_POLL_INTERVAL_SEC = 0.25
     marker = tmp_path / "start-count"
     error = WebSocketTimeoutException("status response timed out")
     pod.status_fault = error
     pod.on_first_status = lambda: _wait_for_file(marker)
-    command = f"echo started >> {shlex.quote(str(marker))}"
+    command = ""
+    if delete_state:
+        command += (
+            'input=$(readlink "/proc/$$/fd/0") && state=${input%/stdin} && '
+            'case "$state" in */harbor-kubernetes/harbor-exec-*) '
+            'rm -rf -- "$state" "$state.receiver" ;; *) exit 99 ;; esac && '
+        )
+    command += f"echo started >> {shlex.quote(str(marker))}"
 
-    with pytest.raises(
-        RuntimeError, match="execution is unknown.*did not publish its start mark"
-    ) as failure:
-        await asyncio.wait_for(environment.exec(command), 5)
+    with pytest.raises(RuntimeError) as failure:
+        await asyncio.wait_for(environment.exec(command, user="root"), 5)
+    assert marker.read_text(encoding="utf-8") == "started\n"
+    assert "execution is unknown" in str(failure.value)
+    assert "did not publish its start mark" in str(failure.value)
     assert failure.value.__cause__ is error
     assert pod.stages[:2] == [_PREPARE, _START]
     assert pod.stages.count(_PREPARE) == pod.stages.count(_START) == 1
-    assert marker.read_text(encoding="utf-8") == "started\n"
+    assert (_SIGNAL in pod.stages) is not delete_state
     assert len(pod.injected) == pod.stages.count(_STATUS) >= 1
     assert _READ not in pod.stages
     assert pod.stages[-1] == _CLEANUP
@@ -599,33 +669,193 @@ async def test_detached_exec_read_can_outlast_the_outage_budget(
     _assert_read_and_cleanup(pod)
 
 
-async def test_detached_exec_reports_failed_pre_start_get_without_sending_start(
+@pytest.mark.parametrize("stage", ["initial", "pre-start"])
+async def test_detached_exec_retries_transient_identity_get(
+    detached: tuple[KubernetesEnvironment, _LocalPod], tmp_path: Path, stage: str
+) -> None:
+    environment, pod = detached
+    if stage == "initial":
+        pod.read_fault = TimeoutError("identity connection timed out")
+    else:
+
+        def fail_pre_start_get() -> None:
+            pod.read_fault = k8s_client.ApiException(status=503)
+            pod.after_prepare = None
+
+        pod.after_prepare = fail_pre_start_get
+    marker = tmp_path / "start-count"
+    result = await environment.exec(
+        f"echo started >> {shlex.quote(str(marker))}; printf complete"
+    )
+    assert (result.stdout, result.stderr, result.return_code) == ("complete", "", 0)
+    assert marker.read_text(encoding="utf-8") == "started\n"
+    if stage == "initial":
+        assert pod.read_fault is None
+        _assert_read_and_cleanup(pod)
+    else:
+        assert pod.stages[:4] == [_PREPARE, _CLEANUP, _PREPARE, _START]
+        _assert_read_and_cleanup(pod, prepares=2)
+
+
+@pytest.mark.parametrize("hold_start", [False, True], ids=["not-sent", "held"])
+async def test_detached_exec_retries_start_after_revocation_takes_permit(
+    detached: tuple[KubernetesEnvironment, _LocalPod], tmp_path: Path, hold_start: bool
+) -> None:
+    environment, pod = detached
+    environment.DETACHED_START_TIMEOUT_SEC = 0.5
+    error = WebSocketTimeoutException("start upgrade timed out")
+    marker = tmp_path / "start-count"
+    if hold_start:
+        pod.defer_stage = _START
+        pod.faults[_START] = error
+    revoked: list[bytes] = []
+
+    def after_cancel(state: Path, code: int, reply: bytes) -> None:
+        assert code == 0
+        assert state.with_suffix(".revoked").is_dir()
+        assert not state.with_suffix(".permit").exists()
+        revoked.append(reply)
+
+    def before_open_start() -> None:
+        if len(pod.prepare_paths) == 1:
+            if not hold_start:
+                raise error
+            return
+        if hold_start:
+            assert pod.deferred_argv is not None
+            late = subprocess.run(
+                pod.deferred_argv, capture_output=True, check=False, timeout=3
+            )
+            assert late.returncode != 0
+            assert not marker.exists()
+
+    pod.after_cancel = after_cancel
+    pod.before_open_start = before_open_start
+    result = await environment.exec(
+        f"echo started >> {shlex.quote(str(marker))}; printf complete"
+    )
+    assert (result.stdout, result.stderr, result.return_code) == ("complete", "", 0)
+    assert marker.read_text(encoding="utf-8") == "started\n"
+    assert len(revoked) == 1 and revoked[0]
+    assert pod.stages.count(_CANCEL) == 1
+    _assert_read_and_cleanup(pod, prepares=2, starts=2)
+
+
+async def test_detached_exec_rereads_revocation_proof_after_lost_reply(
     detached: tuple[KubernetesEnvironment, _LocalPod], tmp_path: Path
 ) -> None:
     environment, pod = detached
-    error = k8s_client.ApiException(status=503, reason="identity GET unavailable")
-    pod.after_prepare = lambda: setattr(pod, "read_fault", error)
-    marker = tmp_path / "launched"
-    with pytest.raises(k8s_client.ApiException) as failure:
-        await environment.exec(f"touch {shlex.quote(str(marker))}")
-    assert failure.value is error
-    assert pod.stages == [_PREPARE, _CLEANUP]
-    assert not marker.exists()
-    _assert_permit_removed(pod)
+    environment.DETACHED_START_TIMEOUT_SEC = 0.5
+    pod.defer_stage = _START
+    pod.faults[_CANCEL] = WebSocketConnectionClosedException("revocation reply lost")
+    receipts: list[tuple[Path, int, bytes]] = []
+    marker = tmp_path / "start-count"
+
+    def after_cancel(state: Path, code: int, reply: bytes) -> None:
+        assert code == 0
+        receipt = state.with_suffix(".revoked")
+        assert stat.S_IMODE(receipt.stat().st_mode) == 0o700
+        receipts.append((receipt, receipt.stat().st_ino, reply))
+
+    pod.after_cancel = after_cancel
+    result = await environment.exec(
+        f"echo started >> {shlex.quote(str(marker))}; printf complete"
+    )
+    assert (result.stdout, result.stderr, result.return_code) == ("complete", "", 0)
+    assert marker.read_text(encoding="utf-8") == "started\n"
+    assert pod.injected == [_START, _CANCEL]
+    first, second = receipts
+    assert first == second and first[2]
+    assert pod.stages.count(_CANCEL) == 2
+    _assert_read_and_cleanup(pod, prepares=2, starts=2)
 
 
-async def test_detached_exec_chains_lost_start_reply_when_no_mark_appears(
-    detached: tuple[KubernetesEnvironment, _LocalPod],
+@pytest.mark.parametrize(
+    "fault", ["expired", "revocation-tls", "revocation-error", "replacement"]
+)
+async def test_detached_exec_preserves_lost_start_error_without_revocation_proof(
+    detached: tuple[KubernetesEnvironment, _LocalPod], fault: str
 ) -> None:
     environment, pod = detached
-    environment.DETACHED_START_TIMEOUT_SEC = 0.25
-    error = WebSocketConnectionClosedException("start response was lost")
+    environment.DETACHED_START_TIMEOUT_SEC = 1.0
+    error = WebSocketTimeoutException("start upgrade timed out")
     pod.defer_stage = _START
     pod.faults[_START] = error
+    if fault == "expired":
+
+        def wait_for_expiry() -> None:
+            [state] = pod.prepare_paths
+            until = time.monotonic() + 3
+            while state.with_suffix(".permit").exists():
+                assert time.monotonic() < until
+                time.sleep(0.01)
+
+        environment.DETACHED_PERMIT_TTL_SEC = 0.5
+        pod.on_first_status = wait_for_expiry
+    else:
+
+        def reject_revocation(_state: Path, _code: int, _reply: bytes) -> None:
+            if fault == "replacement":
+                pod.identity_change = "container"
+                return
+            if fault == "revocation-tls":
+                raise ssl.SSLCertVerificationError("certificate rejected")
+            raise k8s_client.ApiException(status=403)
+
+        pod.after_cancel = reject_revocation
     with pytest.raises(RuntimeError, match="did not publish its start mark") as failure:
         await environment.exec("exit 99")
     assert failure.value.__cause__ is error
-    assert pod.stages.count(_START) == 1
+    assert pod.stages.count(_PREPARE) == pod.stages.count(_START) == 1
+    assert pod.stages.count(_CANCEL) == 1
+
+
+@pytest.mark.parametrize("interrupt", ["cancel", "deadline"])
+async def test_detached_exec_interrupt_after_revocation_does_not_retry(
+    detached: tuple[KubernetesEnvironment, _LocalPod],
+    monkeypatch: pytest.MonkeyPatch,
+    interrupt: str,
+) -> None:
+    environment, pod = detached
+    environment.DETACHED_START_TIMEOUT_SEC = 0.5
+    pod.defer_stage = _START
+    error = WebSocketTimeoutException("start upgrade timed out")
+    pod.faults[_START] = error
+    deadline = asyncio.timeout(None)
+
+    def client_deadline(_timeout_sec: int | None) -> asyncio.Timeout:
+        return deadline
+
+    monkeypatch.setattr(environment, "_exec_deadline", client_deadline)
+    loop = asyncio.get_running_loop()
+    released = threading.Event()
+
+    def interrupt_caller() -> None:
+        if interrupt == "deadline":
+            deadline.reschedule(loop.time())
+        else:
+            task.cancel()
+        loop.call_soon(released.set)
+
+    def cancel_after_receipt(state: Path, code: int, reply: bytes) -> None:
+        assert code == 0 and reply
+        assert state.with_suffix(".revoked").is_dir()
+        loop.call_soon_threadsafe(interrupt_caller)
+        assert released.wait(3)
+
+    pod.after_cancel = cancel_after_receipt
+    task = asyncio.create_task(environment.exec("exit 99"))
+    if interrupt == "deadline":
+        with pytest.raises(
+            RuntimeError, match="did not publish its start mark"
+        ) as failure:
+            await asyncio.wait_for(task, 5)
+        assert failure.value.__cause__ is error
+    else:
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, 5)
+    assert pod.stages.count(_PREPARE) == pod.stages.count(_START) == 1
+    assert pod.stages.count(_CANCEL) == pod.stages.count(_CLEANUP) == 1
     _assert_permit_removed(pod)
 
 
@@ -1018,7 +1248,7 @@ async def test_detached_exec_requires_gnu_tool_during_prepare(
             f": > {shlex.quote(str(launched))}", timeout_sec=_LONG_SEC
         )
     assert not launched.exists()
-    assert _PREPARE in pod.stages and _START not in pod.stages
+    assert pod.stages.count(_PREPARE) == 1 and _START not in pod.stages
     assert _CLEANUP not in pod.stages
     assert all(path != str(coreutils.bin / tool) for path, _ in coreutils.operations())
 
@@ -1791,22 +2021,26 @@ async def test_detached_exec_retires_the_lease_without_waiting_for_ttl(
     _test_executable(
         tmp_path / "setsid",
         '#!/bin/sh\nif [ "$4" = harbor-detach-permit ]; then\n'
-        + f'printf "%s\\n" "$$" > {shlex.quote(str(lease_pid))}\nfi\n'
+        + f'printf "%s\\n" "$$" >> {shlex.quote(str(lease_pid))}\nfi\n'
         + f'exec {shlex.quote(setsid)} "$@"\n',
     )
     monkeypatch.setenv("PATH", f"{tmp_path}{os.pathsep}{os.environ['PATH']}")
     if revoke:
         error = k8s_client.ApiException(status=503, reason="revoke before start")
-        pod.after_prepare = lambda: setattr(pod, "read_fault", error)
-        with pytest.raises(k8s_client.ApiException):
-            await environment.exec("exit 99")
-    else:
-        result = await environment.exec("exit 23")
-        assert result.return_code == 23
 
-    pid = int(lease_pid.read_text(encoding="ascii"))
+        def fail_first_pre_start_get() -> None:
+            pod.read_fault = error
+            pod.after_prepare = None
+
+        pod.after_prepare = fail_first_pre_start_get
+    result = await environment.exec("exit 23")
+    assert result.return_code == 23
+    assert pod.stages.count(_PREPARE) == (2 if revoke else 1)
+
+    pids = [int(pid) for pid in lease_pid.read_text(encoding="ascii").splitlines()]
+    assert len(pids) == (2 if revoke else 1)
     async with asyncio.timeout(1):
-        while _running(pid):
+        while any(_running(pid) for pid in pids):
             await asyncio.sleep(0.02)
     _assert_permit_removed(pod)
 
@@ -2179,6 +2413,7 @@ class _InertCancelTransport:
         outage_sec=2,
         backoff_sec=0.01,
         max_backoff_sec=0.01,
+        max_tries=4,
     )
 
     def __init__(self, scratch: Path, *, multiline_name: bool = False) -> None:
