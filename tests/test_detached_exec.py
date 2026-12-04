@@ -57,7 +57,7 @@ _SIGNAL = "harbor-detach-signal"
 _CLEANUP = "harbor-detach-cleanup"
 _ATTACHED = "attached"
 _LONG_SEC = 121
-_ATTEMPT_SEC = 1.0
+_ATTEMPT_SEC = 5.0
 _CHILD_READY_SEC = 5
 _SHELL_WATCHDOG_SEC = 15
 _COREUTILS = ("timeout", "dd", "stat")
@@ -106,6 +106,8 @@ class _LocalPod(FakeCluster):
         self.streams: list[_ShellStream] = []
         self.injected: list[str] = []
         self.faults: dict[str, Exception] = {}
+        self.before_open_prepare: Callable[[], None] | None = None
+        self.status_fault: Exception | None = None
         self.running_poll_faults: deque[Exception] = deque()
         self.on_running: Callable[[], object] | None = None
         self.after_prepare: Callable[[], object] | None = None
@@ -113,6 +115,7 @@ class _LocalPod(FakeCluster):
         self.read_timeouts: list[int | tuple[float, float] | None] = []
         self.partial_read_fault: Exception | None = None
         self.replace_after_read: str | None = None
+        self.prepare_paths: list[Path] = []
         self.state: Path | None = None
         self.read_modes: list[int] = []
         self.allow_attached = False
@@ -176,10 +179,14 @@ class _LocalPod(FakeCluster):
             if stage != _SIGNAL:
                 state = Path(argv[4])
                 assert state.name.startswith("harbor-exec-")
-                if self.state is None:
+                if stage == _PREPARE:
+                    assert state not in self.prepare_paths, (
+                        "each prepare must receive a fresh command directory"
+                    )
+                    self.prepare_paths.append(state)
                     self.state = state
                 assert self.state == state, (
-                    "all stages must address one command directory"
+                    "all later stages must address the latest command directory"
                 )
                 if stage == self.route_stage_to_replacement:
                     assert self.identity_change is None
@@ -194,6 +201,8 @@ class _LocalPod(FakeCluster):
             argv = command
         self.stages.append(stage)
         self.attempts.append(attempt_timeout_sec)
+        if stage == _PREPARE and self.before_open_prepare is not None:
+            self.before_open_prepare()
 
         def fail(error: Exception) -> None:
             self.injected.append(stage)
@@ -220,7 +229,9 @@ class _LocalPod(FakeCluster):
                 and self.running_poll_faults
             ):
                 fail(self.running_poll_faults.popleft())
-            if fault is not None and stage != _START:
+            if stage == _STATUS and self.status_fault is not None:
+                fail(self.status_fault)
+            if fault is not None and stage not in (_PREPARE, _START):
                 fail(fault)
             if stage == _STATUS and self.release is not None:
                 self.release()
@@ -240,6 +251,8 @@ class _LocalPod(FakeCluster):
                 self.identity_change = self.replace_after_prepare
                 if self.after_prepare is not None:
                     self.after_prepare()
+                if fault is not None:
+                    fail(fault)
             if stage == _START:
                 if self.replace_after_start is not None:
                     self.identity_change = self.replace_after_start
@@ -288,10 +301,10 @@ def _assert_permit_removed(pod: _LocalPod) -> None:
     assert not pod.state.with_suffix(".receiver").exists()
 
 
-def _assert_read_and_cleanup(pod: _LocalPod) -> None:
+def _assert_read_and_cleanup(pod: _LocalPod, *, prepares: int = 1) -> None:
     assert pod.stages.count(_START) == 1
-    assert pod.stages.count(_PREPARE) == 1
-    assert pod.stages.index(_PREPARE) < pod.stages.index(_START)
+    assert pod.stages.count(_PREPARE) == prepares
+    assert pod.stages[: prepares + 1] == [_PREPARE] * prepares + [_START]
     assert _ATTACHED not in pod.stages
     assert (
         pod.stages.index(_STATUS) < pod.stages.index(_READ) < pod.stages.index(_CLEANUP)
@@ -360,6 +373,151 @@ async def test_detached_exec_retries_a_lost_poll_and_returns_the_command_result(
         for bound in pod.read_timeouts
     )
     _assert_read_and_cleanup(pod)
+
+
+@pytest.mark.parametrize("stall", [False, True], ids=["socket-timeout", "wall-timeout"])
+async def test_detached_exec_retries_prepare_after_opener_timeout(
+    detached: tuple[KubernetesEnvironment, _LocalPod],
+    caplog: pytest.LogCaptureFixture,
+    stall: bool,
+) -> None:
+    environment, pod = detached
+    caplog.set_level("INFO", logger="harbor_kubernetes._detached_exec")
+    release = threading.Event()
+
+    def fail_first_open() -> None:
+        if len(pod.prepare_paths) == 1:
+            if stall:
+                # The first opener ignores its socket timeout. Release it only
+                # after exec returns, so a socket timeout alone cannot pass.
+                release.wait()
+            raise WebSocketTimeoutException("Authorization: fake-credential")
+
+    pod.before_open_prepare = fail_first_open
+    try:
+        result = await asyncio.wait_for(environment.exec("printf complete"), 12)
+    finally:
+        release.set()
+
+    assert (result.stdout, result.stderr, result.return_code) == ("complete", "", 0)
+    attempt_bounds = pod.attempts[:2]
+    assert all(
+        bound is not None and 0 < bound <= _ATTEMPT_SEC for bound in attempt_bounds
+    )
+    assert "attempt 1 retrying" in caplog.text
+    assert ("TimeoutError" if stall else "WebSocketTimeoutException") in caplog.text
+    assert "attempt 2 prepared" in caplog.text
+    assert "fake-credential" not in caplog.text
+    _assert_read_and_cleanup(pod, prepares=2)
+
+
+@pytest.mark.parametrize("replaced", [False, True], ids=["same-container", "replaced"])
+async def test_detached_exec_retries_a_lost_prepare_reply_with_a_fresh_permit(
+    detached: tuple[KubernetesEnvironment, _LocalPod], tmp_path: Path, replaced: bool
+) -> None:
+    environment, pod = detached
+    environment.DETACHED_PERMIT_TTL_SEC = 2.0
+    pod.faults[_PREPARE] = WebSocketConnectionClosedException("prepare reply was lost")
+    if replaced:
+        pod.replace_after_prepare = "container"
+    marker = tmp_path / "start-count"
+    command = f"echo started >> {shlex.quote(str(marker))}; printf complete"
+
+    def verify_first_permit() -> None:
+        [first] = pod.prepare_paths
+        assert first.with_suffix(".permit").is_dir()
+        assert not first.exists()
+        pod.after_prepare = None
+
+    pod.after_prepare = verify_first_permit
+    if replaced:
+        with pytest.raises(KubernetesPodGoneError, match="was replaced"):
+            await asyncio.wait_for(environment.exec(command), 5)
+        assert pod.stages == [_PREPARE]
+        assert not marker.exists()
+    else:
+        result = await asyncio.wait_for(environment.exec(command), 5)
+        assert (result.stdout, result.stderr, result.return_code) == ("complete", "", 0)
+        assert marker.read_text(encoding="utf-8") == "started\n"
+        _assert_read_and_cleanup(pod, prepares=2)
+    assert pod.injected == [_PREPARE]
+    abandoned = pod.prepare_paths[0].with_suffix(".permit")
+    async with asyncio.timeout(5):
+        while abandoned.exists():
+            await asyncio.sleep(0.02)
+
+
+@pytest.mark.parametrize("status", [503, 403], ids=["exhausted", "permanent"])
+async def test_detached_exec_bounds_prepare_failures_without_starting(
+    detached: tuple[KubernetesEnvironment, _LocalPod],
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+    status: int,
+) -> None:
+    environment, pod = detached
+    marker = tmp_path / "launched"
+    error = k8s_client.ApiException(status=status, reason="Authorization: fake-secret")
+
+    def fail_open() -> None:
+        raise error
+
+    pod.before_open_prepare = fail_open
+    before = time.time()
+    command = f"touch {shlex.quote(str(marker))}"
+    if status == 503:
+        with pytest.raises(RuntimeError, match=r"3 tries.*503") as failure:
+            await asyncio.wait_for(environment.exec(command), 5)
+        assert failure.value.__cause__ is error
+        assert "fake-secret" not in str(failure.value)
+        outcomes = ["retrying", "retrying", "exhausted"]
+    else:
+        with pytest.raises(k8s_client.ApiException) as rejected:
+            await asyncio.wait_for(environment.exec(command), 5)
+        assert rejected.value is error
+        outcomes = ["failed"]
+
+    assert pod.stages == [_PREPARE] * len(outcomes) + [_CLEANUP]
+    assert not marker.exists()
+    _assert_permit_removed(pod)
+    records = [
+        record for record in caplog.records if "prepare attempt" in record.getMessage()
+    ]
+    assert len(records) == len(outcomes)
+    after = time.time()
+    for attempt, (record, outcome) in enumerate(zip(records, outcomes, strict=True), 1):
+        message = record.getMessage()
+        assert f"attempt {attempt} {outcome}" in message
+        assert f"HTTP {status}" in message
+        assert environment.pod_name in message and environment.namespace in message
+        assert pod.prepare_paths[0].name in message
+        assert before <= record.created <= after
+        assert record.exc_info is None
+    assert "fake-secret" not in caplog.text
+
+
+async def test_detached_exec_reports_unknown_when_status_times_out_after_start(
+    detached: tuple[KubernetesEnvironment, _LocalPod], tmp_path: Path
+) -> None:
+    environment, pod = detached
+    environment.DETACHED_START_TIMEOUT_SEC = 1.0
+    marker = tmp_path / "start-count"
+    error = WebSocketTimeoutException("status response timed out")
+    pod.status_fault = error
+    pod.on_first_status = lambda: _wait_for_file(marker)
+    command = f"echo started >> {shlex.quote(str(marker))}"
+
+    with pytest.raises(
+        RuntimeError, match="execution is unknown.*did not publish its start mark"
+    ) as failure:
+        await asyncio.wait_for(environment.exec(command), 5)
+    assert failure.value.__cause__ is error
+    assert pod.stages[:2] == [_PREPARE, _START]
+    assert pod.stages.count(_PREPARE) == pod.stages.count(_START) == 1
+    assert marker.read_text(encoding="utf-8") == "started\n"
+    assert len(pod.injected) == pod.stages.count(_STATUS) >= 1
+    assert _READ not in pod.stages
+    assert pod.stages[-1] == _CLEANUP
+    _assert_permit_removed(pod)
 
 
 async def test_detached_exec_lost_start_reply_does_not_start_twice(

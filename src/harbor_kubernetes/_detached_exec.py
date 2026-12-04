@@ -38,6 +38,7 @@ _STATE_MISSING: Final = 47
 _STAT_FAILED: Final = 48
 _GNU_PREFLIGHT_REJECTED: Final = 49
 _GNU_PREFLIGHT_REPLY: Final = "missing-gnu"
+_PREPARE_BACKOFF_SEC: Final = (0.1, 0.2)
 _READ_BYTES: Final = 4 * 1024 * 1024
 _RUNTIME_ROOT: Final = "/run"
 _STATE_DIR_NAME: Final = "harbor-kubernetes"
@@ -636,6 +637,84 @@ class DetachedExec:
             )
         return stdout, stderr
 
+    async def _prepare_once(self, deadline: float | None, *, needs_su: bool) -> bytes:
+        # Socket timeouts alone do not bound a stream that keeps sending frames.
+        async with asyncio.timeout(self._attempt(deadline)):
+            exchange = asyncio.create_task(
+                self._exchange(
+                    deadline,
+                    "prepare",
+                    _PREPARE,
+                    self._directory,
+                    str(self._timing.permit_sec),
+                    "yes" if needs_su else "no",
+                    str(self._timing.attempt_sec),
+                    _PROBE,
+                )
+            )
+            try:
+                prepared, _ = await asyncio.shield(exchange)
+            except asyncio.CancelledError:
+                # Cancel the exchange but do not wait past the bound for its close.
+                exchange.cancel()
+                exchange.add_done_callback(
+                    lambda task: None if task.cancelled() else task.exception()
+                )
+                raise
+        return prepared
+
+    def _log_prepare_attempt(
+        self, command_id: str, attempt: int, outcome: str, cause: str = "none"
+    ) -> None:
+        _LOG.log(
+            logging.INFO if outcome == "prepared" else logging.WARNING,
+            "Detached exec prepare attempt %d %s for pod %s (command %s; cause: %s)",
+            attempt,
+            outcome,
+            self._pod_label,
+            command_id,
+            cause,
+        )
+
+    async def _prepare(self, deadline: float | None, *, needs_su: bool) -> _GnuTools:
+        command_id = self._directory
+        attempt = 1
+        while True:
+            try:
+                tools = _GnuTools.from_prepare(
+                    await self._prepare_once(deadline, needs_su=needs_su)
+                )
+            except asyncio.CancelledError:
+                self._log_prepare_attempt(
+                    command_id, attempt, "cancelled", "CancelledError"
+                )
+                raise
+            except Exception as error:
+                # HTTP headers, bodies and transport messages can include credentials.
+                cause = type(error).__name__
+                if isinstance(error, k8s_client.ApiException) and isinstance(
+                    error.status, int
+                ):
+                    cause += f" (HTTP {error.status})"
+                if not _is_transient(error):
+                    self._log_prepare_attempt(command_id, attempt, "failed", cause)
+                    raise
+                if attempt > len(_PREPARE_BACKOFF_SEC):
+                    self._log_prepare_attempt(command_id, attempt, "exhausted", cause)
+                    raise RuntimeError(
+                        f"Detached exec prepare failed after {attempt} tries: {cause}"
+                    ) from error
+                self._log_prepare_attempt(command_id, attempt, "retrying", cause)
+                await asyncio.sleep(_PREPARE_BACKOFF_SEC[attempt - 1])
+                await self._verify_identity(deadline)
+                attempt += 1
+                # The old prepare may still publish its permit. Its lease can
+                # expire without touching the permit for this attempt.
+                self._directory = f"{command_id}-{attempt}"
+            else:
+                self._log_prepare_attempt(command_id, attempt, "prepared")
+                return tools
+
     async def _checked_exchange(
         self,
         deadline: float | None,
@@ -732,11 +811,12 @@ class DetachedExec:
                         if stderr:
                             diagnostic = stderr
                     await asyncio.sleep(self._timing.poll_sec)
-        except TimeoutError:
+        except TimeoutError as error:
             detail = decode_output(diagnostic).strip() or "(no output)"
             raise RuntimeError(
-                f"Detached exec did not publish its start mark; supervisor.stderr: {detail}"
-            ) from last_error
+                "Command execution is unknown. Detached exec did not publish its "
+                + f"start mark; supervisor.stderr: {detail}"
+            ) from (last_error or error)
 
     async def _retry(
         self,
@@ -932,17 +1012,7 @@ class DetachedExec:
             async with deadline:
                 end = deadline.when()
                 self._identity = await self._read_identity(self._attempt(end))
-                prepared, _ = await self._exchange(
-                    end,
-                    "prepare",
-                    _PREPARE,
-                    self._directory,
-                    str(self._timing.permit_sec),
-                    "yes" if needs_su else "no",
-                    str(self._timing.attempt_sec),
-                    _PROBE,
-                )
-                tools = _GnuTools.from_prepare(prepared)
+                tools = await self._prepare(end, needs_su=needs_su)
                 if timeout_sec is not None:
                     # GNU timeout becomes the existing group leader.
                     script = timed_command(
