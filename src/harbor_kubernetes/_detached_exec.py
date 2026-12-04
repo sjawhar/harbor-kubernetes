@@ -338,6 +338,7 @@ _REVOKE_UNCONFIRMED = (
 report_revocation() {{
     if private_dir "$revoked"; then
         printf {_REVOKED_REPLY.decode()!r}
+        exit
     fi
 }}
 """
@@ -345,11 +346,14 @@ report_revocation() {{
 # Only a caller that can retry needs a receipt. Otherwise retain the original
 # revocation, including when an invalid state path must be left untouched.
 if [ "$3" = proof ] && { ! present "$directory" || valid_private_dir "$directory"; }; then
+    # A losing start can remove its directory without removing the receipt.
+    report_revocation
     # This rename and start's rename to receiver compete for the same permit.
     # Expiry or deletion of the permit is not a receipt.
-    if ! private_dir "$revoked" && private_dir "$permit"; then
+    if private_dir "$permit"; then
         mv -T -- "$permit" "$revoked" 2>/dev/null || ! present "$permit" || exit 1
     fi
+    report_revocation
 else
 """
     + _REVOKE

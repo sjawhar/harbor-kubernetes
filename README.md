@@ -31,6 +31,8 @@ the pod identity reads or in prepare before it sends start. If no start mark
 arrives by the start deadline, it retries only if revocation took that attempt's
 launch permit before start could take it. Revocation moves the permit to a private
 path, so another revocation can report the same move if the first reply is lost.
+A late start that loses the permit race can remove the command directory
+without invalidating the receipt.
 A missing permit or missing state does not prove that the command did not run.
 If the runner cannot prove that, it does not retry and reports that execution
 is unknown.
