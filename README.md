@@ -45,7 +45,9 @@ path and a single-use permit. The runner removes the old attempt's state when
 it can, and any unused permit expires. The runner logs the number, cause, and
 time of each failed attempt. If the caller's deadline cancels an active attempt,
 the log says `caller deadline`. If the caller cancels it, the log says
-`caller cancellation`.
+`caller cancellation`. If either interrupts revocation after a start-mark
+failure, the same warning appends `after <cause>` with the sanitized cause of
+that failure.
 
 By default, prepare has separate five-second limits for connection setup and
 TLS, the HTTP upgrade, each WebSocket frame, and the in-container capability

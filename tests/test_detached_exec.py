@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import fcntl
+import logging
 import os
 import shlex
 import shutil
@@ -1163,8 +1164,19 @@ async def test_detached_exec_interrupt_after_revocation_does_not_retry(
         with pytest.raises(asyncio.CancelledError):
             await asyncio.wait_for(task, 5)
     cause = "caller deadline" if interrupt == "deadline" else "caller cancellation"
-    assert "attempt 1 cancelled" in caplog.text
-    assert f"cause: {cause})" in caplog.text
+    records = [
+        record
+        for record in caplog.records
+        if record.name == "harbor_kubernetes._detached_exec"
+        and record.levelno == logging.WARNING
+        and "Detached exec attempt" in record.getMessage()
+    ]
+    assert len(records) == 1
+    message = records[0].getMessage()
+    start_cause = "start mark timeout: WebSocketTimeoutException"
+    assert "attempt 1 cancelled" in message
+    assert f"cause: {cause} after {start_cause})" in message
+    assert str(error) not in caplog.text
     assert pod.stages.count(_PREPARE) == pod.stages.count(_START) == 1
     assert pod.stages.count(_CANCEL) == pod.stages.count(_CLEANUP) == 1
     _assert_permit_removed(pod)

@@ -1142,9 +1142,9 @@ class DetachedExec:
                                     command_id,
                                     attempt,
                                     "cancelled",
-                                    "caller deadline"
+                                    f"caller deadline after {cause}"
                                     if deadline.expired()
-                                    else "caller cancellation",
+                                    else f"caller cancellation after {cause}",
                                 )
                                 raise
                             awaiting_revocation = None
