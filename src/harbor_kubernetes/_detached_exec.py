@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import shlex
+import ssl
 import tempfile
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
@@ -14,7 +15,8 @@ from uuid import uuid4
 
 from harbor.environments.base import ExecResult
 from kubernetes import client as k8s_client
-from urllib3.exceptions import HTTPError
+from urllib3.exceptions import HTTPError, MaxRetryError
+from urllib3.exceptions import SSLError as UrllibSSLError
 from websocket import (
     WebSocketAddressException,
     WebSocketConnectionClosedException,
@@ -38,6 +40,7 @@ _STATE_MISSING: Final = 47
 _STAT_FAILED: Final = 48
 _GNU_PREFLIGHT_REJECTED: Final = 49
 _GNU_PREFLIGHT_REPLY: Final = "missing-gnu"
+_REVOKED_REPLY: Final = b"permit-revoked\n"
 _READ_BYTES: Final = 4 * 1024 * 1024
 _RUNTIME_ROOT: Final = "/run"
 _STATE_DIR_NAME: Final = "harbor-kubernetes"
@@ -62,6 +65,7 @@ _PATHS = (
 directory=$1
 permit="$directory.permit"
 receiver="$directory.receiver"
+revoked="$directory.revoked"
 
 present() { [ -L "$1" ] || [ -e "$1" ]; }
 unsafe() { printf 'Unsafe detached exec state path: %s\n' "$1" >&2; exit 1; }
@@ -330,8 +334,32 @@ fi
 
 _REVOKE_UNCONFIRMED = (
     _EXISTING_ROOT
+    + f"""
+report_revocation() {{
+    if private_dir "$revoked"; then
+        printf {_REVOKED_REPLY.decode()!r}
+        exit
+    fi
+}}
+"""
+    + r"""
+# Only a caller that can retry needs a receipt. Otherwise retain the original
+# revocation, including when an invalid state path must be left untouched.
+if [ "$3" = proof ] && { ! present "$directory" || valid_private_dir "$directory"; }; then
+    # A losing start can remove its directory without removing the receipt.
+    report_revocation
+    # This rename and start's rename to receiver compete for the same permit.
+    # Expiry or deletion of the permit is not a receipt.
+    if private_dir "$permit"; then
+        mv -T -- "$permit" "$revoked" 2>/dev/null || ! present "$permit" || exit 1
+    fi
+    report_revocation
+else
+"""
     + _REVOKE
     + r"""
+fi
+
 if private_dir "$directory"; then
     cd -- "$directory" || exit
     umask 077
@@ -345,10 +373,14 @@ if private_dir "$directory"; then
         if present started; then
             private_dir "$receiver" || unsafe "$receiver"
             [ ! -L started ] && [ -f started ] || unsafe "$directory/started"
-            # Even an empty mark file must give Python something to reject.
-            cat -- started && printf '\n'
+            # A mark reply cannot equal the receipt, even for a corrupt mark.
+            printf '\n' && cat -- started
+        else
+            report_revocation
         fi
     ) 9>>lock
+else
+    report_revocation
 fi
 """
 )
@@ -433,13 +465,32 @@ fi
     + _REQUIRE_ROOT
     + _REVOKE
     + r"""
-if private_dir "$directory"; then
-    cd -- "$directory" || exit
-    umask 077
-    (flock -x -w 1 9 && rm -rf -- "$directory") 9>>lock || exit
+# A losing start can remove the command directory, but not its siblings.
+revocation_proven=no
+if private_dir "$revoked"; then
+    rmdir -- "$revoked" 2>/dev/null || ! present "$revoked" || exit 1
+    revocation_proven=yes
 fi
 if private_dir "$receiver"; then
     rmdir -- "$receiver" 2>/dev/null || ! present "$receiver" || exit 1
+    revocation_proven=no
+fi
+
+remove_command_state() {
+    cd -- "$directory" || return
+    umask 077
+    (
+        flock -x -w 1 9 || exit
+        # The directory may have vanished while we waited on the open lock.
+        private_dir "$directory" || exit 1
+        rm -rf -- "$directory"
+    ) 9>>lock
+}
+if private_dir "$directory"; then
+    remove_command_state || {
+        cleanup_status=$?
+        [ "$revocation_proven" = yes ] && ! present "$directory" || exit "$cleanup_status"
+    }
 fi
 """
 )
@@ -461,6 +512,10 @@ class _GnuPreflightError(RuntimeError):
     pass
 
 
+class _StartMarkTimeout(RuntimeError):
+    pass
+
+
 _ATTEMPT_ERRORS = (
     OSError,
     HTTPError,
@@ -472,11 +527,38 @@ _ATTEMPT_ERRORS = (
 )
 
 
+def _is_permanent_tls_error(error: Exception) -> bool:
+    cause: BaseException | None = error
+    if isinstance(cause, k8s_client.ApiException):
+        cause = cause.__cause__ or cause.__context__
+    if isinstance(cause, MaxRetryError):
+        cause = cause.reason
+    if isinstance(cause, UrllibSSLError):
+        # Prefer the error urllib3 wrapped over unrelated exception context.
+        wrapped = cause.args[0] if cause.args else None
+        cause = (
+            wrapped
+            if isinstance(wrapped, BaseException)
+            else cause.__cause__ or cause.__context__
+        )
+    return isinstance(cause, ssl.SSLCertVerificationError)
+
+
 def _is_transient(error: Exception) -> bool:
     if isinstance(error, k8s_client.ApiException):
         status = error.status
         return status in (0, 408, 429) or (status is not None and 500 <= status < 600)
     return isinstance(error, _ATTEMPT_ERRORS)
+
+
+def _safe_cause(error: BaseException) -> str:
+    # HTTP headers, bodies and transport messages can include credentials.
+    if isinstance(error, _StartMarkTimeout) and error.__cause__ is not None:
+        return f"start mark timeout: {_safe_cause(error.__cause__)}"
+    cause = type(error).__name__
+    if isinstance(error, k8s_client.ApiException) and isinstance(error.status, int):
+        cause += f" (HTTP {error.status})"
+    return cause
 
 
 class RunExec(Protocol):
@@ -505,6 +587,7 @@ class DetachedTiming:
     outage_sec: float
     backoff_sec: float
     max_backoff_sec: float
+    max_tries: int
 
 
 @dataclass(frozen=True)
@@ -636,6 +719,32 @@ class DetachedExec:
             )
         return stdout, stderr
 
+    async def _prepare_once(self, deadline: float | None, *, needs_su: bool) -> bytes:
+        prepared, _ = await self._exchange(
+            deadline,
+            "prepare",
+            _PREPARE,
+            self._directory,
+            str(self._timing.permit_sec),
+            "yes" if needs_su else "no",
+            str(self._timing.attempt_sec),
+            _PROBE,
+        )
+        return prepared
+
+    def _log_attempt(
+        self, command_id: str, attempt: int, outcome: str, cause: str = "none"
+    ) -> None:
+        _LOG.log(
+            logging.INFO if outcome == "prepared" else logging.WARNING,
+            "Detached exec attempt %d %s for pod %s (command %s; cause: %s)",
+            attempt,
+            outcome,
+            self._pod_label,
+            command_id,
+            cause,
+        )
+
     async def _checked_exchange(
         self,
         deadline: float | None,
@@ -711,8 +820,9 @@ class DetachedExec:
     ) -> _Completion | None:
         diagnostic = b""
         last_error = start_error
+        start_deadline = asyncio.timeout_at(start_end)
         try:
-            async with asyncio.timeout_at(start_end):
+            async with start_deadline:
                 while True:
                     try:
                         stdout, stderr = await self._checked_exchange(
@@ -732,11 +842,14 @@ class DetachedExec:
                         if stderr:
                             diagnostic = stderr
                     await asyncio.sleep(self._timing.poll_sec)
-        except TimeoutError:
+        except TimeoutError as error:
+            if not start_deadline.expired():
+                raise
             detail = decode_output(diagnostic).strip() or "(no output)"
-            raise RuntimeError(
-                f"Detached exec did not publish its start mark; supervisor.stderr: {detail}"
-            ) from last_error
+            raise _StartMarkTimeout(
+                "Command execution is unknown. Detached exec did not publish its "
+                + f"start mark; supervisor.stderr: {detail}"
+            ) from (last_error or error)
 
     async def _retry(
         self,
@@ -777,7 +890,9 @@ class DetachedExec:
                             stderr_sink=stderr_sink,
                         )
                     except Exception as error:
-                        if not _is_transient(error):
+                        if not _is_transient(error) or (
+                            stage == "cancel" and _is_permanent_tls_error(error)
+                        ):
                             raise
                         last_error = error
                         for sink, offset in sinks:
@@ -841,7 +956,10 @@ class DetachedExec:
                 )
             return await run_file_work(partial(_decode_files, stdout, stderr))
 
-    async def _cleanup(self, *, cancel: bool, stat_path: str) -> None:
+    async def _cleanup(
+        self, *, cancel: bool, stat_path: str, prove_non_start: bool = False
+    ) -> bool:
+        """Return true only when revocation took the permit before start."""
         # Give each operation a fresh budget even if the caller's deadline expired.
         budget = 2 * self._timing.attempt_sec
 
@@ -856,11 +974,15 @@ class DetachedExec:
                 return b""
             except (RuntimeError, *_ATTEMPT_ERRORS) as error:
                 _LOG.warning(
-                    "Could not %s detached exec %s: %s", stage, self._directory, error
+                    "Could not %s detached exec %s: %s",
+                    stage,
+                    self._directory,
+                    _safe_cause(error) if isinstance(error, _ATTEMPT_ERRORS) else error,
                 )
                 return b""
             return stdout
 
+        revoked = False
         try:
             if cancel:
                 group = self._group
@@ -872,9 +994,11 @@ class DetachedExec:
                             _REVOKE_UNCONFIRMED,
                             self._directory,
                             stat_path,
+                            "proof" if prove_non_start else "",
                             outage_sec=budget,
                         )
-                        if mark:
+                        revoked = mark == _REVOKED_REPLY
+                        if mark and not revoked:
                             group = _Group.from_mark(mark)
                     except KubernetesPodGoneError:
                         raise
@@ -882,9 +1006,11 @@ class DetachedExec:
                         _LOG.warning(
                             "Could not confirm detached exec start mark for %s: %s",
                             self._directory,
-                            error,
+                            _safe_cause(error)
+                            if isinstance(error, _ATTEMPT_ERRORS)
+                            else error,
                         )
-                        return
+                        return False
                 if group is not None:
                     proof = (str(group.pgid), str(group.start_time))
                     # The TERM exec refreshes the snapshot. Keep an earlier
@@ -910,10 +1036,11 @@ class DetachedExec:
                         *members,
                     )
             await best_effort("cleanup", _CLEANUP, self._directory, stat_path)
+            return revoked
         except KubernetesPodGoneError:
             # A replacement has none of this invocation's state. In particular,
             # losing the pod here must not discard an already complete result.
-            pass
+            return False
 
     async def run(
         self,
@@ -923,62 +1050,136 @@ class DetachedExec:
         deadline: asyncio.Timeout,
         timeout_sec: int | None = None,
     ) -> ExecResult:
-        start_attempted = False
-        complete = False
-        prepare_rejected = False
-        tools: _GnuTools | None = None
+        command_id = self._directory
+        attempt = 1
+        pause = self._timing.backoff_sec
+        cleanup_pending = False
+        start_attempted = complete = False
+        stat_path = ""
+        awaiting_revocation: _StartMarkTimeout | None = None
         loop = asyncio.get_running_loop()
         try:
             async with deadline:
                 end = deadline.when()
-                self._identity = await self._read_identity(self._attempt(end))
-                prepared, _ = await self._exchange(
-                    end,
-                    "prepare",
-                    _PREPARE,
-                    self._directory,
-                    str(self._timing.permit_sec),
-                    "yes" if needs_su else "no",
-                    str(self._timing.attempt_sec),
-                    _PROBE,
-                )
-                tools = _GnuTools.from_prepare(prepared)
-                if timeout_sec is not None:
-                    # GNU timeout becomes the existing group leader.
-                    script = timed_command(
-                        shlex.quote(script),
-                        shlex.quote(tools.timeout),
-                        timeout_sec,
-                        replace_shell=True,
-                    )
-                start_end = loop.time() + self._timing.start_sec
-                start_bound = start_end if end is None else min(start_end, end)
-                # A failed GET has not sent start. Never take it for a lost reply.
-                await self._verify_identity(start_bound)
-                start_attempted = True
-                start_error = await self._send_start(script, start_bound, tools)
-                completion = await self._wait_started(
-                    start_end, start_bound, start_error, tools.stat
-                )
-                if completion is None:
-                    completion = await self._wait_completed(end, tools.stat)
-                code, stdout_size, stderr_size = completion
-                stdout, stderr = await self._read_output(
-                    end, stdout_size, stderr_size, tools
-                )
-                complete = True
-                return ExecResult(stdout=stdout, stderr=stderr, return_code=code)
-        except _GnuPreflightError:
-            prepare_rejected = True
-            raise
-        except KubernetesPodGoneError:
-            self._identity = None
+                while True:
+                    try:
+                        if self._identity is None:
+                            self._identity = await self._read_identity(
+                                self._attempt(end)
+                            )
+                        else:
+                            await self._verify_identity(end)
+                        cleanup_pending = True
+                        tools = _GnuTools.from_prepare(
+                            await self._prepare_once(end, needs_su=needs_su)
+                        )
+                        stat_path = tools.stat
+                        self._log_attempt(command_id, attempt, "prepared")
+                        launch = script
+                        if timeout_sec is not None:
+                            # GNU timeout becomes the existing group leader.
+                            launch = timed_command(
+                                shlex.quote(script),
+                                shlex.quote(tools.timeout),
+                                timeout_sec,
+                                replace_shell=True,
+                            )
+                        start_end = loop.time() + self._timing.start_sec
+                        start_bound = start_end if end is None else min(start_end, end)
+                        # A failed GET has not sent start. Never take it for a lost reply.
+                        await self._verify_identity(start_bound)
+                        start_attempted = True
+                        start_error = await self._send_start(launch, start_bound, tools)
+                        completion = await self._wait_started(
+                            start_end, start_bound, start_error, stat_path
+                        )
+                        if completion is None:
+                            completion = await self._wait_completed(end, stat_path)
+                        code, stdout_size, stderr_size = completion
+                        stdout, stderr = await self._read_output(
+                            end, stdout_size, stderr_size, tools
+                        )
+                        complete = True
+                        return ExecResult(
+                            stdout=stdout, stderr=stderr, return_code=code
+                        )
+                    except asyncio.CancelledError:
+                        self._log_attempt(
+                            command_id,
+                            attempt,
+                            "cancelled",
+                            "caller deadline"
+                            if deadline.expired()
+                            else "caller cancellation",
+                        )
+                        raise
+                    except Exception as error:
+                        cause = _safe_cause(error)
+                        retryable = (
+                            not start_attempted
+                            and _is_transient(error)
+                            and not _is_permanent_tls_error(error)
+                        )
+                        if isinstance(
+                            error, (_GnuPreflightError, KubernetesPodGoneError)
+                        ):
+                            cleanup_pending = False
+                        elif isinstance(error, _StartMarkTimeout):
+                            # Cleanup also handles any mark that arrived too late.
+                            # Finish this attempt's cleanup only once, even if cancelled.
+                            cleanup_pending = False
+                            awaiting_revocation = error
+                            try:
+                                retryable = await shield_and_finish(
+                                    self._cleanup(
+                                        cancel=True,
+                                        stat_path=stat_path,
+                                        prove_non_start=True,
+                                    )
+                                )
+                            except asyncio.CancelledError:
+                                self._log_attempt(
+                                    command_id,
+                                    attempt,
+                                    "cancelled",
+                                    f"caller deadline after {cause}"
+                                    if deadline.expired()
+                                    else f"caller cancellation after {cause}",
+                                )
+                                raise
+                            awaiting_revocation = None
+                        if not retryable:
+                            self._log_attempt(command_id, attempt, "failed", cause)
+                            raise
+                        if attempt >= self._timing.max_tries:
+                            self._log_attempt(command_id, attempt, "exhausted", cause)
+                            raise RuntimeError(
+                                f"Detached exec failed after {attempt} tries: {cause}"
+                            ) from error
+                        self._log_attempt(command_id, attempt, "retrying", cause)
+
+                    if cleanup_pending:
+                        cleanup_pending = False
+                        await shield_and_finish(
+                            self._cleanup(cancel=False, stat_path=stat_path)
+                        )
+                    await asyncio.sleep(pause)
+                    pause = min(2 * pause, self._timing.max_backoff_sec)
+                    attempt += 1
+                    # A late prepare can only publish its own expiring permit.
+                    self._directory = f"{command_id}-{attempt}"
+                    start_attempted = False
+                    stat_path = ""
+        except TimeoutError:
+            if deadline.expired() and awaiting_revocation is not None:
+                # Keep the start error if the caller's deadline ends during cleanup.
+                raise awaiting_revocation
             raise
         finally:
-            if self._identity is not None and not prepare_rejected:
+            if cleanup_pending:
                 await shield_and_finish(
                     self._cleanup(
                         cancel=start_attempted and not complete,
-                        stat_path=tools.stat if tools is not None else "",
+                        stat_path=stat_path,
                     )
                 )
