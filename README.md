@@ -39,11 +39,17 @@ If the runner cannot prove that, it does not retry and reports that execution
 is unknown.
 
 The runner makes at most four attempts with increasing waits, starting at
-half a second. All attempts share the caller's deadline and must use the
-same pod and container once identified. Each attempt gets a fresh state path
-and a single-use permit. The runner removes the old attempt's state when it
-can, and any unused permit expires. It logs each failed attempt with its
-number, cause, and time. Prepare has a five-second limit by default.
+half a second. All attempts share the caller's deadline, if set, and must use
+the same pod and container once identified. Each attempt gets a fresh state
+path and a single-use permit. The runner removes the old attempt's state when
+it can, and any unused permit expires. The runner logs the number, cause, and
+time of each failed attempt. If the caller's deadline cancels an active attempt,
+the log says `caller deadline`. If the caller cancels it, the log says
+`caller cancellation`.
+
+By default, prepare has separate five-second limits for connection setup and
+TLS, the HTTP upgrade, each WebSocket frame, and the in-container capability
+probe. There is no separate time limit for the whole prepare exchange.
 
 After start, a lost exec connection does not stop the command. The runner
 reconnects to check its status and read its output. The connection and HTTP

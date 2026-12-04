@@ -26,6 +26,8 @@ from typing import BinaryIO, cast, final, override
 import pytest
 from harbor.environments.base import ExecResult
 from kubernetes import client as k8s_client
+from urllib3 import HTTPSConnectionPool
+from urllib3.exceptions import MaxRetryError, SSLError
 from websocket import WebSocketConnectionClosedException, WebSocketTimeoutException
 
 from harbor_kubernetes import _detached_exec
@@ -73,6 +75,13 @@ def _host_gnu_path(tool: str) -> str:
 
 def _fixture_prepare_reply() -> bytes:
     return b"".join(os.fsencode(_host_gnu_path(tool)) + b"\0" for tool in _COREUTILS)
+
+
+def _wrapped_tls_eof() -> MaxRetryError:
+    # The wrapped error, not its text or an earlier error, decides the retry.
+    eof = SSLError(ssl.SSLEOFError("handshake EOF: CERTIFICATE_VERIFY_FAILED"))
+    eof.__context__ = ssl.SSLCertVerificationError("an earlier TLS failure")
+    return MaxRetryError(HTTPSConnectionPool("api.invalid"), "/pod", eof)
 
 
 @final
@@ -388,29 +397,19 @@ async def test_detached_exec_retries_a_lost_poll_and_returns_the_command_result(
     _assert_read_and_cleanup(pod)
 
 
-@pytest.mark.parametrize("stall", [False, True], ids=["socket-timeout", "wall-timeout"])
 async def test_detached_exec_retries_prepare_after_opener_timeout(
     detached: tuple[KubernetesEnvironment, _LocalPod],
     caplog: pytest.LogCaptureFixture,
-    stall: bool,
 ) -> None:
     environment, pod = detached
     caplog.set_level("INFO", logger="harbor_kubernetes._detached_exec")
-    release = threading.Event()
 
     def fail_first_open() -> None:
         if len(pod.prepare_paths) == 1:
-            if stall:
-                # The first opener ignores its socket timeout. Release it only
-                # after exec returns, so a socket timeout alone cannot pass.
-                release.wait()
             raise WebSocketTimeoutException("Authorization: fake-credential")
 
     pod.before_open_prepare = fail_first_open
-    try:
-        result = await asyncio.wait_for(environment.exec("printf complete"), 12)
-    finally:
-        release.set()
+    result = await asyncio.wait_for(environment.exec("printf complete"), 12)
 
     assert (result.stdout, result.stderr, result.return_code) == ("complete", "", 0)
     attempt_bounds = [
@@ -422,11 +421,32 @@ async def test_detached_exec_retries_prepare_after_opener_timeout(
         bound is not None and 0 < bound <= _ATTEMPT_SEC for bound in attempt_bounds
     )
     assert "attempt 1 retrying" in caplog.text
-    assert ("TimeoutError" if stall else "WebSocketTimeoutException") in caplog.text
+    assert "WebSocketTimeoutException" in caplog.text
     assert "attempt 2 prepared" in caplog.text
     assert pod.stages[:4] == [_PREPARE, _CLEANUP, _PREPARE, _START]
     assert "fake-credential" not in caplog.text
     _assert_read_and_cleanup(pod, prepares=2)
+
+
+async def test_detached_exec_prepare_can_outlast_one_stage_budget(
+    detached: tuple[KubernetesEnvironment, _LocalPod],
+) -> None:
+    environment, pod = detached
+    stage_budget = 1.0
+    environment.DETACHED_ATTEMPT_TIMEOUT_SEC = stage_budget
+
+    def delay_stage() -> None:
+        assert pod.attempts[-1] == stage_budget
+        time.sleep(0.65 * stage_budget)
+
+    # The opener and the prepare reply each take less than their own budget.
+    pod.before_open_prepare = delay_stage
+    pod.after_prepare = delay_stage
+    result = await asyncio.wait_for(environment.exec("printf complete"), 5)
+
+    assert (result.stdout, result.stderr, result.return_code) == ("complete", "", 0)
+    assert pod.stages[:2] == [_PREPARE, _START]
+    _assert_read_and_cleanup(pod)
 
 
 async def test_detached_exec_does_not_retry_a_certificate_verification_error(
@@ -449,6 +469,43 @@ async def test_detached_exec_does_not_retry_a_certificate_verification_error(
     assert "attempt 1 failed" in caplog.text
     assert "cause: SSLCertVerificationError" in caplog.text
     assert "private certificate detail" not in caplog.text
+
+
+@pytest.mark.parametrize("link", ["args", "cause", "context"])
+async def test_detached_exec_does_not_retry_wrapped_certificate_rejection(
+    detached: tuple[KubernetesEnvironment, _LocalPod],
+    caplog: pytest.LogCaptureFixture,
+    link: str,
+) -> None:
+    environment, pod = detached
+    certificate_error = ssl.SSLCertVerificationError("private certificate detail")
+    if link == "args":
+        wrapped = SSLError(certificate_error)
+    else:
+        wrapped = SSLError("TLS failed")
+        if link == "cause":
+            wrapped.__cause__ = certificate_error
+        else:
+            wrapped.__context__ = certificate_error
+    error = k8s_client.ApiException(status=0, reason="private certificate detail")
+    error.__context__ = MaxRetryError(
+        HTTPSConnectionPool("api.invalid"), "/pod", wrapped
+    )
+
+    def fail_pre_start_get() -> None:
+        pod.read_fault = error
+        pod.after_prepare = None
+
+    pod.after_prepare = fail_pre_start_get
+    with pytest.raises(k8s_client.ApiException) as rejected:
+        await asyncio.wait_for(environment.exec("exit 99"), 5)
+
+    assert rejected.value is error
+    assert pod.stages == [_PREPARE, _CLEANUP]
+    assert "attempt 1 failed" in caplog.text
+    assert "cause: ApiException (HTTP 0)" in caplog.text
+    assert "private certificate detail" not in caplog.text
+    _assert_permit_removed(pod)
 
 
 @pytest.mark.parametrize("replaced", [False, True], ids=["same-container", "replaced"])
@@ -699,6 +756,34 @@ async def test_detached_exec_retries_transient_identity_get(
         _assert_read_and_cleanup(pod, prepares=2)
 
 
+@pytest.mark.parametrize("api_wrapper", [False, True], ids=["urllib3", "api"])
+async def test_detached_exec_retries_wrapped_tls_eof_before_start(
+    detached: tuple[KubernetesEnvironment, _LocalPod],
+    tmp_path: Path,
+    api_wrapper: bool,
+) -> None:
+    environment, pod = detached
+    error: Exception = _wrapped_tls_eof()
+    if api_wrapper:
+        api_error = k8s_client.ApiException(status=0)
+        api_error.__context__ = error
+        error = api_error
+
+    def fail_pre_start_get() -> None:
+        pod.read_fault = error
+        pod.after_prepare = None
+
+    pod.after_prepare = fail_pre_start_get
+    marker = tmp_path / "start-count"
+    result = await environment.exec(
+        f"echo started >> {shlex.quote(str(marker))}; printf complete"
+    )
+    assert (result.stdout, result.stderr, result.return_code) == ("complete", "", 0)
+    assert marker.read_text(encoding="utf-8") == "started\n"
+    assert pod.stages[:4] == [_PREPARE, _CLEANUP, _PREPARE, _START]
+    _assert_read_and_cleanup(pod, prepares=2)
+
+
 @pytest.mark.parametrize("hold_start", [False, True], ids=["not-sent", "held"])
 async def test_detached_exec_retries_start_after_revocation_takes_permit(
     detached: tuple[KubernetesEnvironment, _LocalPod], tmp_path: Path, hold_start: bool
@@ -903,8 +988,13 @@ def test_detached_cleanup_tolerates_only_proven_non_start_disappearance(
         assert list(root.iterdir()) == [directory]
 
 
+@pytest.mark.parametrize(
+    "identity_eof", [False, True], ids=["lost-reply", "lost-reply-and-identity-eof"]
+)
 async def test_detached_exec_rereads_revocation_proof_after_lost_reply(
-    detached: tuple[KubernetesEnvironment, _LocalPod], tmp_path: Path
+    detached: tuple[KubernetesEnvironment, _LocalPod],
+    tmp_path: Path,
+    identity_eof: bool,
 ) -> None:
     environment, pod = detached
     environment.DETACHED_START_TIMEOUT_SEC = 3.0
@@ -918,6 +1008,9 @@ async def test_detached_exec_rereads_revocation_proof_after_lost_reply(
         receipt = state.with_suffix(".revoked")
         assert stat.S_IMODE(receipt.stat().st_mode) == 0o700
         receipts.append((receipt, receipt.stat().st_ino, reply))
+        if identity_eof and len(receipts) == 1:
+            # The REST read before the next revocation request can fail too.
+            pod.read_fault = _wrapped_tls_eof()
 
     pod.after_cancel = after_cancel
     result = await environment.exec(
@@ -926,6 +1019,7 @@ async def test_detached_exec_rereads_revocation_proof_after_lost_reply(
     assert (result.stdout, result.stderr, result.return_code) == ("complete", "", 0)
     assert marker.read_text(encoding="utf-8") == "started\n"
     assert pod.injected == [_START, _CANCEL]
+    assert pod.read_fault is None
     first, second = receipts
     assert first == second and first[2]
     assert pod.stages.count(_CANCEL) == 2
@@ -973,8 +1067,60 @@ async def test_detached_exec_preserves_lost_start_error_without_revocation_proof
 
 
 @pytest.mark.parametrize("interrupt", ["cancel", "deadline"])
+async def test_detached_exec_logs_interruption_during_prepare(
+    detached: tuple[KubernetesEnvironment, _LocalPod],
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+    interrupt: str,
+) -> None:
+    environment, pod = detached
+    deadline = asyncio.timeout(None)
+
+    def client_deadline(_timeout_sec: int | None) -> asyncio.Timeout:
+        return deadline
+
+    monkeypatch.setattr(environment, "_exec_deadline", client_deadline)
+    loop = asyncio.get_running_loop()
+    prepared = asyncio.Event()
+    release = threading.Event()
+
+    def hold_reply() -> None:
+        loop.call_soon_threadsafe(prepared.set)
+        assert release.wait(5)
+
+    pod.after_prepare = hold_reply
+    task = asyncio.create_task(environment.exec("exit 99", timeout_sec=_LONG_SEC))
+    try:
+        await asyncio.wait_for(prepared.wait(), 3)
+        if interrupt == "deadline":
+            deadline.reschedule(loop.time())
+            result = await asyncio.wait_for(task, 5)
+            assert (result.stdout, result.stderr, result.return_code) == (
+                None,
+                f"Command timed out after {_LONG_SEC} seconds",
+                TIMEOUT_EXIT_CODE,
+            )
+        else:
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(task, 5)
+    finally:
+        release.set()
+        if not task.done():
+            task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+    cause = "caller deadline" if interrupt == "deadline" else "caller cancellation"
+    assert "attempt 1 cancelled" in caplog.text
+    assert f"cause: {cause})" in caplog.text
+    assert pod.stages == [_PREPARE, _CLEANUP]
+    _assert_permit_removed(pod)
+
+
+@pytest.mark.parametrize("interrupt", ["cancel", "deadline"])
 async def test_detached_exec_interrupt_after_revocation_does_not_retry(
     detached: tuple[KubernetesEnvironment, _LocalPod],
+    caplog: pytest.LogCaptureFixture,
     monkeypatch: pytest.MonkeyPatch,
     interrupt: str,
 ) -> None:
@@ -1016,6 +1162,9 @@ async def test_detached_exec_interrupt_after_revocation_does_not_retry(
     else:
         with pytest.raises(asyncio.CancelledError):
             await asyncio.wait_for(task, 5)
+    cause = "caller deadline" if interrupt == "deadline" else "caller cancellation"
+    assert "attempt 1 cancelled" in caplog.text
+    assert f"cause: {cause})" in caplog.text
     assert pod.stages.count(_PREPARE) == pod.stages.count(_START) == 1
     assert pod.stages.count(_CANCEL) == pod.stages.count(_CLEANUP) == 1
     _assert_permit_removed(pod)

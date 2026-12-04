@@ -528,13 +528,20 @@ _ATTEMPT_ERRORS = (
 
 
 def _is_permanent_tls_error(error: Exception) -> bool:
-    # The REST client can wrap a TLS rejection in an API or retry error.
     cause: BaseException | None = error
-    if isinstance(error, k8s_client.ApiException):
-        cause = error.__cause__ or error.__context__
+    if isinstance(cause, k8s_client.ApiException):
+        cause = cause.__cause__ or cause.__context__
     if isinstance(cause, MaxRetryError):
         cause = cause.reason
-    return isinstance(cause, (ssl.SSLCertVerificationError, UrllibSSLError))
+    if isinstance(cause, UrllibSSLError):
+        # Prefer the error urllib3 wrapped over unrelated exception context.
+        wrapped = cause.args[0] if cause.args else None
+        cause = (
+            wrapped
+            if isinstance(wrapped, BaseException)
+            else cause.__cause__ or cause.__context__
+        )
+    return isinstance(cause, ssl.SSLCertVerificationError)
 
 
 def _is_transient(error: Exception) -> bool:
@@ -713,29 +720,16 @@ class DetachedExec:
         return stdout, stderr
 
     async def _prepare_once(self, deadline: float | None, *, needs_su: bool) -> bytes:
-        # Socket timeouts alone do not bound a stream that keeps sending frames.
-        async with asyncio.timeout(self._attempt(deadline)):
-            exchange = asyncio.create_task(
-                self._exchange(
-                    deadline,
-                    "prepare",
-                    _PREPARE,
-                    self._directory,
-                    str(self._timing.permit_sec),
-                    "yes" if needs_su else "no",
-                    str(self._timing.attempt_sec),
-                    _PROBE,
-                )
-            )
-            try:
-                prepared, _ = await asyncio.shield(exchange)
-            except asyncio.CancelledError:
-                # Cancel the exchange but do not wait past the bound for its close.
-                exchange.cancel()
-                exchange.add_done_callback(
-                    lambda task: None if task.cancelled() else task.exception()
-                )
-                raise
+        prepared, _ = await self._exchange(
+            deadline,
+            "prepare",
+            _PREPARE,
+            self._directory,
+            str(self._timing.permit_sec),
+            "yes" if needs_su else "no",
+            str(self._timing.attempt_sec),
+            _PROBE,
+        )
         return prepared
 
     def _log_attempt(
@@ -1111,7 +1105,12 @@ class DetachedExec:
                         )
                     except asyncio.CancelledError:
                         self._log_attempt(
-                            command_id, attempt, "cancelled", "CancelledError"
+                            command_id,
+                            attempt,
+                            "cancelled",
+                            "caller deadline"
+                            if deadline.expired()
+                            else "caller cancellation",
                         )
                         raise
                     except Exception as error:
@@ -1140,7 +1139,12 @@ class DetachedExec:
                                 )
                             except asyncio.CancelledError:
                                 self._log_attempt(
-                                    command_id, attempt, "cancelled", cause
+                                    command_id,
+                                    attempt,
+                                    "cancelled",
+                                    "caller deadline"
+                                    if deadline.expired()
+                                    else "caller cancellation",
                                 )
                                 raise
                             awaiting_revocation = None
@@ -1168,8 +1172,7 @@ class DetachedExec:
                     stat_path = ""
         except TimeoutError:
             if deadline.expired() and awaiting_revocation is not None:
-                # Cleanup used to run outside the caller's deadline. If that
-                # deadline ends during cleanup, keep the error that led here.
+                # Keep the start error if the caller's deadline ends during cleanup.
                 raise awaiting_revocation
             raise
         finally:
