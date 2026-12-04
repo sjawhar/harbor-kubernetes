@@ -465,16 +465,32 @@ fi
     + _REQUIRE_ROOT
     + _REVOKE
     + r"""
-if private_dir "$directory"; then
-    cd -- "$directory" || exit
-    umask 077
-    (flock -x -w 1 9 && rm -rf -- "$directory") 9>>lock || exit
+# A losing start can remove the command directory, but not its siblings.
+revocation_proven=no
+if private_dir "$revoked"; then
+    rmdir -- "$revoked" 2>/dev/null || ! present "$revoked" || exit 1
+    revocation_proven=yes
 fi
 if private_dir "$receiver"; then
     rmdir -- "$receiver" 2>/dev/null || ! present "$receiver" || exit 1
+    revocation_proven=no
 fi
-if private_dir "$revoked"; then
-    rmdir -- "$revoked" 2>/dev/null || ! present "$revoked" || exit 1
+
+remove_command_state() {
+    cd -- "$directory" || return
+    umask 077
+    (
+        flock -x -w 1 9 || exit
+        # The directory may have vanished while we waited on the open lock.
+        private_dir "$directory" || exit 1
+        rm -rf -- "$directory"
+    ) 9>>lock
+}
+if private_dir "$directory"; then
+    remove_command_state || {
+        cleanup_status=$?
+        [ "$revocation_proven" = yes ] && ! present "$directory" || exit "$cleanup_status"
+    }
 fi
 """
 )

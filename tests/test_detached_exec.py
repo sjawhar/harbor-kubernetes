@@ -327,7 +327,8 @@ def _assert_read_and_cleanup(
     assert root.is_dir() and not root.is_symlink()
     assert root.stat().st_uid == os.geteuid()
     assert stat.S_IMODE(root.stat().st_mode) == 0o700
-    assert pod.state is not None and not pod.state.exists()
+    for state in pod.prepare_paths:
+        assert not state.exists()
     _assert_permit_removed(pod)
     assert all(stream.closed for stream in pod.streams)
 
@@ -837,6 +838,69 @@ async def test_detached_exec_removes_revoked_attempt_state_when_late_start_remov
     assert (result.stdout, result.stderr, result.return_code) == ("complete", "", 0)
     assert marker.read_text(encoding="utf-8") == "started\n"
     _assert_read_and_cleanup(pod, prepares=2, starts=2)
+
+
+@pytest.mark.parametrize(
+    ("sibling", "hook", "remove_directory"),
+    [
+        pytest.param("revoked", "cd", True, id="revoked-before-cd"),
+        pytest.param("revoked", "umask", True, id="revoked-before-lock-open"),
+        pytest.param("revoked", "flock", True, id="revoked-after-lock-open"),
+        pytest.param("receiver", "cd", True, id="consumed-before-cd"),
+        pytest.param("receiver", "flock", True, id="consumed-after-lock-open"),
+        pytest.param("permit", "cd", True, id="unrevoked-before-cd"),
+        pytest.param(None, "cd", True, id="no-receipt-before-cd"),
+        pytest.param("revoked", "cd", False, id="cd-error-with-state"),
+        pytest.param("revoked", "flock", False, id="lock-error-with-state"),
+    ],
+)
+def test_detached_cleanup_tolerates_only_proven_non_start_disappearance(
+    tmp_path: Path, sibling: str | None, hook: str, remove_directory: bool
+) -> None:
+    runtime = tmp_path / "run"
+    runtime.mkdir(mode=0o755)
+    root = runtime / Path(STATE_ROOT).name
+    root.mkdir(mode=0o700)
+    directory = root / "harbor-exec-cleanup-race"
+    directory.mkdir(mode=0o700)
+    if sibling is not None:
+        directory.with_suffix(f".{sibling}").mkdir(mode=0o700)
+
+    action = (
+        f'    rm -rf -- "$directory" || exit\n    command {hook} "$@"\n'
+        if remove_directory
+        else "    return 42\n"
+    )
+    interleaving = f"""
+{hook}() {{
+    if present "$permit" || present "$receiver" || present "$revoked"; then
+        echo 'cleanup did not remove siblings first' >&2
+        exit 1
+    fi
+{action}}}
+"""
+    cleanup = _detached_exec._CLEANUP  # pyright: ignore[reportPrivateUsage]
+    done = subprocess.run(
+        [
+            "sh",
+            "-c",
+            _remap_detached_path_assignments(interleaving + cleanup, runtime),
+            _CLEANUP,
+            str(directory),
+            _host_gnu_path("stat"),
+        ],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        check=False,
+        timeout=3,
+    )
+    assert done.stdout == b""
+    if remove_directory:
+        assert (done.returncode == 0) == (sibling == "revoked"), done.stderr
+        assert not list(root.iterdir())
+    else:
+        assert done.returncode == 42, done.stderr
+        assert list(root.iterdir()) == [directory]
 
 
 async def test_detached_exec_rereads_revocation_proof_after_lost_reply(
