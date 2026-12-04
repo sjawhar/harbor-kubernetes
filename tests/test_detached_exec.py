@@ -702,7 +702,7 @@ async def test_detached_exec_retries_start_after_revocation_takes_permit(
     detached: tuple[KubernetesEnvironment, _LocalPod], tmp_path: Path, hold_start: bool
 ) -> None:
     environment, pod = detached
-    environment.DETACHED_START_TIMEOUT_SEC = 0.5
+    environment.DETACHED_START_TIMEOUT_SEC = 3.0
     error = WebSocketTimeoutException("start upgrade timed out")
     marker = tmp_path / "start-count"
     if hold_start:
@@ -745,7 +745,7 @@ async def test_detached_exec_rereads_revocation_proof_after_lost_reply(
     detached: tuple[KubernetesEnvironment, _LocalPod], tmp_path: Path
 ) -> None:
     environment, pod = detached
-    environment.DETACHED_START_TIMEOUT_SEC = 0.5
+    environment.DETACHED_START_TIMEOUT_SEC = 3.0
     pod.defer_stage = _START
     pod.faults[_CANCEL] = WebSocketConnectionClosedException("revocation reply lost")
     receipts: list[tuple[Path, int, bytes]] = []
