@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import errno
+import inspect
 import json
 import os
 import pwd
@@ -12,7 +13,7 @@ import threading
 import time
 from collections.abc import Mapping
 from pathlib import Path
-from typing import override
+from typing import Any, ClassVar, override
 
 import pytest
 from harbor.models.task.config import NetworkMode, NetworkPolicy
@@ -1241,6 +1242,46 @@ def test_preflight_reads_a_dot_before_tilde_relative_to_the_working_directory(
         work / "~" / "config", ["remote-cluster"], current="remote-cluster"
     )
     KubernetesEnvironment.preflight()
+
+
+def test_harbors_own_preflight_call_reaches_the_credential_check(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # `harbor run` calls the hook through this factory method. Harbor 0.26 and newer
+    # pass it the job's environment kwargs; older releases take none.
+    from harbor.environments.factory import EnvironmentFactory
+
+    passes_kwargs = (
+        "kwargs" in inspect.signature(EnvironmentFactory.run_preflight).parameters
+    )
+    job_kwargs: dict[str, Any] = (
+        {"kwargs": {"namespace": _NAMESPACE}} if passes_kwargs else {}
+    )
+    _with_kubeconfig_locations(monkeypatch, tmp_path / "missing")
+    with pytest.raises(SystemExit, match="found neither"):
+        EnvironmentFactory.run_preflight(
+            None, import_path="harbor_kubernetes:KubernetesEnvironment", **job_kwargs
+        )
+
+
+def test_preflight_keeps_harbors_validation_of_a_subclass_options(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    options = pytest.importorskip(
+        "harbor.environments.options",
+        reason="Harbor 0.26 added declared environment options",
+    )
+
+    class DeclaresOptions(KubernetesEnvironment):
+        options_model: ClassVar[type[object]] = options.EnvironmentOptions
+
+    kubeconfig = _write_kubeconfig(
+        tmp_path / "kubeconfig", ["remote-cluster"], current="remote-cluster"
+    )
+    _with_kubeconfig_locations(monkeypatch, kubeconfig)
+    with pytest.raises(ValueError, match="Unknown option 'not_an_option'"):
+        DeclaresOptions.preflight({"not_an_option": True})
+    DeclaresOptions.preflight({"auto_mounting": False})
 
 
 class _PodDeletionFails(FakeCluster):
