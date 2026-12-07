@@ -22,6 +22,7 @@ from hashlib import sha256
 from ipaddress import ip_address
 from pathlib import Path
 from typing import (
+    Any,
     BinaryIO,
     Final,
     Protocol,
@@ -633,8 +634,17 @@ class KubernetesEnvironment(BaseEnvironment):
 
     @classmethod
     @override
-    def preflight(cls) -> None:
-        """Refuse a run when neither in-cluster credentials nor a kubeconfig exists."""
+    def preflight(cls, kwargs: dict[str, Any] | None = None) -> None:
+        """Refuse a run when neither in-cluster credentials nor a kubeconfig exists.
+
+        Harbor 0.26 and newer pass the job's environment kwargs, and Harbor's own hook
+        validates them against a subclass's declared ``options_model``. Older Harbor
+        releases call this hook without arguments.
+        """
+        if kwargs is None:
+            super().preflight()
+        else:
+            super().preflight(kwargs)
         if Path(SERVICE_TOKEN_FILENAME).exists():
             return
         kubeconfigs = _kubeconfig_locations(KUBE_CONFIG_DEFAULT_LOCATION)

@@ -238,7 +238,7 @@ def _run_harbor(
         capture_output=True,
         text=True,
     ).stdout.strip()
-    assert version in {"0.23.0", "0.24.0"}
+    assert version in {"0.23.0", "0.24.0", "0.25.0", "0.26.0", "0.27.0", "0.28.0"}
     observer = CiliumPolicyObserver(
         e2e_cluster.custom_objects_api, e2e_cluster.namespace
     )
