@@ -151,7 +151,8 @@ If you manage Harbor as a project dependency, install the `harbor` extra instead
 uv add 'harbor-kubernetes[harbor] @ git+https://github.com/sjawhar/harbor-kubernetes'
 ```
 
-It is tested with Harbor 0.23.0 and 0.24.0 on Python 3.12 or newer.
+It supports Harbor 0.23 through 0.28 on Python 3.12 or newer, and is tested with the
+newest release of each of those minors: 0.23.0, 0.24.0, 0.25.0, 0.26.0, 0.27.0 and 0.28.0.
 The Python Kubernetes client must be 30.1.0 or newer for binary WebSocket frames.
 
 ## Job configuration
