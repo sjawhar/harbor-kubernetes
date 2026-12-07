@@ -336,3 +336,12 @@ HARBOR_MEMORY_REQUIRE_VMHWM=1 uv run --no-sync pytest -q -s -k memory
 HARBOR_MEMORY_REQUIRE_VMHWM=1 HARBOR_TRANSFER_MIB=1024 uv run --no-sync pytest -q -s -k memory
 HARBOR_MEMORY_REQUIRE_VMHWM=1 HARBOR_TRANSFER_BYTES=8060000000 uv run --no-sync pytest -q -s -k memory
 ```
+
+## Releasing
+
+Set `version` in `pyproject.toml`, run `uv lock`, and add the release's entry to
+`CHANGELOG.md`. After that change is on `main`, push a tag named for the version
+(`v0.1.0`). The `release` workflow builds the sdist and wheel with `uv build` and
+publishes them to PyPI with trusted publishing from the repository's `pypi`
+environment, so the PyPI project must name this repository, the `release.yml`
+workflow and the `pypi` environment as a trusted publisher.
