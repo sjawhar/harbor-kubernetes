@@ -12,4 +12,4 @@
 - Sets the pod's CPU and memory requests and limits from the task. Job kwargs set the namespace, runtime class, labels, annotations, image pull policy, pod-ready timeout, and ephemeral-storage request and limit.
 - Provides extension points for host integrations (`pod_manifest`, `network_policy_manifest`, `remote_command`, `resolve_image_mount_reference`, `cluster_dns_probe_target` and the lifecycle hooks), and `harbor_kubernetes.testing`, a fake cluster for their tests.
 - Ships a `py.typed` marker.
-- Supports Harbor 0.23.0 through 0.24.x, installed beside Harbor or through the `harbor` extra, on Python 3.12 or newer with the Kubernetes Python client 30.1.0 or newer.
+- Supports Harbor 0.23.0 through 0.28.x, installed beside Harbor or through the `harbor` extra, on Python 3.12 or newer with the Kubernetes Python client 30.1.0 or newer.
