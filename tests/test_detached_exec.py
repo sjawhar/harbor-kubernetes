@@ -2272,7 +2272,8 @@ time.sleep(30)  # Stay alive past the test watchdog unless killed.
 def _running(pid: int) -> bool:
     try:
         status = Path(f"/proc/{pid}/stat").read_text(encoding="ascii")
-    except FileNotFoundError:
+    except (FileNotFoundError, ProcessLookupError):
+        # A process reaped after the open makes the read fail with ESRCH.
         return False
     return status.rpartition(") ")[2].split()[0] not in {"Z", "X"}
 
