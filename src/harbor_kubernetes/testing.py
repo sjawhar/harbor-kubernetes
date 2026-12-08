@@ -439,12 +439,15 @@ def fake_environment(
     pod_labels: dict[str, str] | None = None,
     runtime_class_name: str | None = None,
     annotations: dict[str, str] | None = None,
+    session_id_annotation: bool = True,
+    image_pull_secrets: list[str] | None = None,
     docker_image: str | None = IMAGE,
     workdir: Path | None = None,
     mounts: list[ServiceVolumeConfig] | None = None,
     ephemeral_storage_request: str | None = None,
     ephemeral_storage_limit: str | None = None,
     allow_public_network: bool = True,
+    allow_image_mounts: bool = True,
     cluster_dns_ip: str | None = None,
 ) -> KubernetesEnvironment:
     """Build *environment_class* against *cluster* with fast polling for tests."""
@@ -468,12 +471,15 @@ def fake_environment(
         pod_labels=pod_labels,
         runtime_class_name=runtime_class_name,
         annotations=annotations,
+        session_id_annotation=session_id_annotation,
+        image_pull_secrets=image_pull_secrets,
         network_policy=network_policy(baseline),
         phase_network_policies=[network_policy(phase)],
         mounts=mounts,
         ephemeral_storage_request=ephemeral_storage_request,
         ephemeral_storage_limit=ephemeral_storage_limit,
         allow_public_network=allow_public_network,
+        allow_image_mounts=allow_image_mounts,
         cluster_dns_ip=cluster_dns_ip,
         apis=KubernetesApis(
             cluster, cluster, cluster.open_exec, cluster.open_exec_bounded

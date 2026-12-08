@@ -170,6 +170,7 @@ Configure the environment at the Harbor job level:
       "pod_labels": {"app.kubernetes.io/part-of": "harbor"},
       "annotations": {"example.com/owner": "evaluation-team"},
       "image_pull_policy": "IfNotPresent",
+      "image_pull_secrets": ["registry-credentials"],
       "pod_ready_timeout_sec": 900,
       "ephemeral_storage_request": "8Gi",
       "ephemeral_storage_limit": "16Gi"
@@ -179,7 +180,30 @@ Configure the environment at the Harbor job level:
 ```
 
 `namespace` is required. `runtime_class_name`, labels, annotations, image-pull policy,
-timeout, and ephemeral-storage quantities are optional pod settings.
+image-pull Secrets, timeout, and ephemeral-storage quantities are optional pod settings.
+`image_pull_secrets` names Secrets of type `kubernetes.io/dockerconfigjson` in the
+trial namespace. The kubelet uses them to pull the task image, for example from a
+private registry.
+
+Each trial pod carries two labels that the environment sets: `harbor-kubernetes/session`,
+the pod name, by which the trial's network policy selects the pod, and
+`harbor-kubernetes/session-id-digest`, the first 63 hex digits of the SHA-256 of
+Harbor's session id. `pod_labels` may not set either. By default the pod also carries
+the session id itself in the annotation `harbor-kubernetes/session-id`. When a new
+attempt at a trial finds a pod of the same name, it deletes and replaces the pod only
+if the label or the annotation shows the pod was made for the same session.
+
+Some clusters admit only pods whose annotations are on an exact allowlist, and only
+namespaced configuration, scratch and claim volumes. For such a cluster, set
+`session_id_annotation: false` to leave out the session-id annotation. Also set
+`allow_image_mounts: false` to refuse, before the pod is created, a trial whose Harbor
+mounts include an `image` mount, which the pod would otherwise mount as a Kubernetes
+image volume. The refusal names each image mount. Both settings are `true` by default.
+[Hawk](https://github.com/METR/hawk)'s
+[final-pod admission policy](https://github.com/METR/hawk/blob/28e6f5b5cdc96fdc8a48b2c736f343f3a71bb15e/infra/hawk/pod_security.yaml)
+is such a policy. A trial pod with both settings `false` passes it, as long as its
+annotations are on that policy's allowlist and its runtime class, if set, is one that
+the policy allows.
 
 `kube_context` names a context of the kubeconfig: the files that `KUBECONFIG` names,
 or `~/.kube/config` when `KUBECONFIG` is not set. When `kube_context` is set, the

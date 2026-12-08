@@ -70,6 +70,7 @@ from harbor_kubernetes.network_policy import (
     DNS_PORT,
     PUBLIC_NETWORK_REFUSAL,
     SESSION_ID_ANNOTATION,
+    SESSION_ID_DIGEST_LABEL,
     SESSION_LABEL,
     CiliumNetworkPolicyManifest,
     CiliumPolicyOwnerPatch,
@@ -143,11 +144,14 @@ class KubernetesEnvironmentKwargs(TypedDict, total=False):
     runtime_class_name: str
     pod_labels: dict[str, str]
     annotations: dict[str, str]
+    session_id_annotation: bool
     image_pull_policy: str
+    image_pull_secrets: list[str]
     pod_ready_timeout_sec: float
     ephemeral_storage_request: str
     ephemeral_storage_limit: str
     allow_public_network: bool
+    allow_image_mounts: bool
     cluster_dns_ip: str
 
 
@@ -588,11 +592,14 @@ class KubernetesEnvironment(BaseEnvironment):
         runtime_class_name: str | None = None,
         pod_labels: Mapping[str, str] | None = None,
         annotations: Mapping[str, str] | None = None,
+        session_id_annotation: bool = True,
         image_pull_policy: str = DEFAULT_IMAGE_PULL_POLICY,
+        image_pull_secrets: Sequence[str] | None = None,
         pod_ready_timeout_sec: float = DEFAULT_POD_READY_TIMEOUT_SEC,
         ephemeral_storage_request: str | None = None,
         ephemeral_storage_limit: str | None = None,
         allow_public_network: bool = True,
+        allow_image_mounts: bool = True,
         cluster_dns_ip: str | None = None,
         apis: KubernetesApis | None = None,
         **kwargs: Unpack[BaseEnvironmentKwargs],
@@ -604,12 +611,22 @@ class KubernetesEnvironment(BaseEnvironment):
         self.runtime_class_name: str | None = runtime_class_name
         self.pod_labels: dict[str, str] = validated_pod_labels(pod_labels)
         self.annotations: dict[str, str] = dict(annotations or {})
+        self.session_id_annotation: bool = session_id_annotation
         self.image_pull_policy: str = image_pull_policy
+        if isinstance(image_pull_secrets, str):
+            raise ValueError(
+                "image_pull_secrets must be a list of Secret names, not one string"
+            )
+        self.image_pull_secrets: list[str] = list(image_pull_secrets or [])
         self.pod_ready_timeout_sec: float = pod_ready_timeout_sec
         self.ephemeral_storage_request: str | None = ephemeral_storage_request
         self.ephemeral_storage_limit: str | None = ephemeral_storage_limit
         self.allow_public_network: bool = allow_public_network
+        self.allow_image_mounts: bool = allow_image_mounts
         self.cluster_dns_ip: str | None = cluster_dns_ip
+        self.session_id_digest: str = sha256(session_id.encode("utf-8")).hexdigest()[
+            :K8S_NAME_MAX_LENGTH
+        ]
         self.pod_name: str = _k8s_name(session_id)
         self.network_policy_name: str = f"{self.pod_name}-sandbox-egress"
         self._apis_lock: asyncio.Lock = asyncio.Lock()
@@ -695,6 +712,18 @@ class KubernetesEnvironment(BaseEnvironment):
                 f"{self.type()} boots prebuilt images only; set [environment] "
                 + "docker_image (this provider has no image builder)."
             )
+        if not self.allow_image_mounts:
+            refused = [
+                f"{mount['source']!r} at {mount['target']!r}"
+                for mount in self._mounts
+                if mount["type"] == "image"
+            ]
+            if refused:
+                raise ValueError(
+                    f"image mounts are refused ({', '.join(refused)}): this "
+                    + "environment was configured with allow_image_mounts=false, so "
+                    + "a trial's pod mounts no image volume"
+                )
 
     @override
     def validate_network_policy_support(
@@ -814,17 +843,21 @@ class KubernetesEnvironment(BaseEnvironment):
         if self.ephemeral_storage_limit is not None:
             limits["ephemeral-storage"] = self.ephemeral_storage_limit
         volumes, volume_mounts = self._image_volumes()
+        annotations = dict(self.annotations)
+        if self.session_id_annotation:
+            annotations[SESSION_ID_ANNOTATION] = self.session_id
         return k8s_client.V1Pod(
             api_version="v1",
             kind="Pod",
             metadata=k8s_client.V1ObjectMeta(
                 name=self.pod_name,
                 namespace=self.namespace,
-                labels={**self.pod_labels, SESSION_LABEL: self.pod_name},
-                annotations={
-                    **self.annotations,
-                    SESSION_ID_ANNOTATION: self.session_id,
+                labels={
+                    **self.pod_labels,
+                    SESSION_LABEL: self.pod_name,
+                    SESSION_ID_DIGEST_LABEL: self.session_id_digest,
                 },
+                annotations=annotations or None,
             ),
             spec=k8s_client.V1PodSpec(
                 containers=[
@@ -847,6 +880,11 @@ class KubernetesEnvironment(BaseEnvironment):
                     )
                 ],
                 restart_policy="Never",
+                image_pull_secrets=[
+                    k8s_client.V1LocalObjectReference(name=name)
+                    for name in self.image_pull_secrets
+                ]
+                or None,
                 automount_service_account_token=False,
                 enable_service_links=False,
                 runtime_class_name=self.runtime_class_name,
@@ -1079,15 +1117,23 @@ class KubernetesEnvironment(BaseEnvironment):
                 name=self.pod_name,
                 namespace=self.namespace,
             )
-            existing_metadata = existing.metadata
-            owner = (
-                None
-                if existing_metadata is None
-                else (existing_metadata.annotations or {}).get(SESSION_ID_ANNOTATION)
-            )
-            if owner != self.session_id:
+            existing_metadata = existing.metadata or k8s_client.V1ObjectMeta()
+            existing_labels = existing_metadata.labels or {}
+            existing_annotations = existing_metadata.annotations or {}
+            owner = existing_annotations.get(SESSION_ID_ANNOTATION)
+            # A pod made by 0.1.0 names its session in the annotation alone.
+            if (
+                existing_labels.get(SESSION_ID_DIGEST_LABEL) != self.session_id_digest
+                and owner != self.session_id
+            ):
+                claimant = (
+                    f"Harbor session {owner!r}"
+                    if owner is not None
+                    else "a Harbor session whose id digest is "
+                    + repr(existing_labels.get(SESSION_ID_DIGEST_LABEL))
+                )
                 raise RuntimeError(
-                    f"Pod {self.pod_name} already exists for Harbor session {owner!r}, "
+                    f"Pod {self.pod_name} already exists for {claimant}, "
                     + f"not {self.session_id!r}: both fold to one pod name, so it is "
                     + "not this trial's to replace."
                 ) from error
