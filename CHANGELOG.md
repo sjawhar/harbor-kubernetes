@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.0
 
 - Adds `image_pull_secrets`, a list of Secret names the trial pod pulls its image with.
 - Labels each trial pod `harbor-kubernetes/session-id-digest` with a digest of Harbor's session id. A new attempt at a trial replaces a same-named pod only if that label shows it was made for the same session, or, on a pod without the label (made by 0.1.0), the `harbor-kubernetes/session-id` annotation does; a pod that names no session is refused with an error that says so. The deletion carries the read pod's uid as a precondition, so a pod created again under the name in between is not deleted. `pod_labels` may not set the label, and `annotations` may no longer set the `harbor-kubernetes/session-id` annotation.
