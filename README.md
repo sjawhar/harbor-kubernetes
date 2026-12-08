@@ -142,13 +142,13 @@ running inside a cluster.
 Install the package into the environment that runs Harbor:
 
 ```bash
-uv tool install harbor --with 'harbor-kubernetes @ git+https://github.com/sjawhar/harbor-kubernetes'
+uv tool install harbor --with harbor-kubernetes
 ```
 
 If you manage Harbor as a project dependency, install the `harbor` extra instead:
 
 ```bash
-uv add 'harbor-kubernetes[harbor] @ git+https://github.com/sjawhar/harbor-kubernetes'
+uv add 'harbor-kubernetes[harbor]'
 ```
 
 It supports Harbor 0.23 through 0.28 on Python 3.12 or newer, and is tested with the
