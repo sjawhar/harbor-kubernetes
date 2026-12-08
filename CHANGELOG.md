@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Adds `network_policy_backend`. `"cilium"`, the default, behaves as before. `"label"` is for clusters that run Cilium but do not serve the namespaced CiliumNetworkPolicy, such as GKE Dataplane V2: it creates no policy object and gives a `no-network` trial's pod the label `harbor-no-network: "true"`, which a NetworkPolicy the operator applies to the trial namespace must enforce. A no-network trial still starts only once TCP to the cluster DNS reads closed from the pod. The label backend refuses `allowlist` phases and network-mode changes after start.
+- Refuses `pod_labels` that set `harbor-no-network`, under either backend.
+
 ## 0.1.0
 
 - Adds `harbor_kubernetes:KubernetesEnvironment`, a Harbor environment selected with `environment.import_path`. It runs each trial as one Kubernetes pod from the task's prebuilt `docker_image` and carries Harbor's commands and file transfers over Kubernetes exec. It refuses Docker Compose tasks and tasks without a prebuilt image.
