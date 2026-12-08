@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import json
 import time
 from dataclasses import dataclass
+from typing import cast
 from uuid import uuid4
 
 import pytest
@@ -11,7 +13,7 @@ from kubernetes import client as k8s_client
 from kubernetes import config as k8s_config
 
 _IMAGE = "python:3.13-slim"
-_NAMESPACE_PREFIX = "harbor-kubernetes-e2e"
+_NAMESPACE_FORMAT = "harbor-kubernetes-e2e-{id}"
 _POLL_INTERVAL_SEC = 1
 _NAMESPACE_DELETE_TIMEOUT_SEC = 180
 _POD_READY_TIMEOUT_SEC = 180
@@ -29,6 +31,7 @@ class E2ECluster:
     namespace: str
     cluster_dns_ip: str
     custom_objects_api: k8s_client.CustomObjectsApi
+    environment_kwargs: dict[str, object]
 
 
 def pytest_addoption(parser: pytest.Parser) -> None:
@@ -52,6 +55,18 @@ def pytest_addoption(parser: pytest.Parser) -> None:
         metavar="CONTEXT",
         help="kubeconfig context for --e2e; required when E2E tests are enabled",
     )
+    group.addoption(
+        "--e2e-namespace-format",
+        default=_NAMESPACE_FORMAT,
+        metavar="FORMAT",
+        help="name of the --e2e scratch namespace; {id} is replaced by a random id",
+    )
+    group.addoption(
+        "--e2e-environment-kwargs",
+        default="{}",
+        metavar="JSON",
+        help="JSON object of extra environment kwargs for the --e2e Harbor jobs",
+    )
 
 
 def pytest_configure(config: pytest.Config) -> None:
@@ -64,6 +79,24 @@ def pytest_configure(config: pytest.Config) -> None:
     )
     if config.getoption("--e2e") and not config.getoption("--kube-context"):
         raise pytest.UsageError("--e2e requires --kube-context CONTEXT")
+    if "{id}" not in _namespace_format(config):
+        raise pytest.UsageError("--e2e-namespace-format must contain {id}")
+    _environment_kwargs(config)
+
+
+def _namespace_format(config: pytest.Config) -> str:
+    namespace_format = config.getoption("--e2e-namespace-format")
+    assert isinstance(namespace_format, str)
+    return namespace_format
+
+
+def _environment_kwargs(config: pytest.Config) -> dict[str, object]:
+    raw = config.getoption("--e2e-environment-kwargs")
+    assert isinstance(raw, str)
+    environment_kwargs: object = json.loads(raw)
+    if not isinstance(environment_kwargs, dict):
+        raise pytest.UsageError("--e2e-environment-kwargs must be a JSON object")
+    return cast(dict[str, object], environment_kwargs)
 
 
 def pytest_collection_modifyitems(
@@ -90,10 +123,12 @@ def e2e_cluster(request: pytest.FixtureRequest):
     """Create, preflight, and always delete one session-scoped scratch namespace."""
     kube_context = request.config.getoption("--kube-context")
     assert isinstance(kube_context, str)
+    namespace_format = _namespace_format(request.config)
+    environment_kwargs = _environment_kwargs(request.config)
     k8s_config.load_kube_config(context=kube_context)
     core_api = k8s_client.CoreV1Api()
     custom_objects_api = k8s_client.CustomObjectsApi()
-    namespace = f"{_NAMESPACE_PREFIX}-{uuid4().hex[:12]}"
+    namespace = namespace_format.format(id=uuid4().hex[:12])
     namespace_created = False
 
     try:
@@ -110,6 +145,7 @@ def e2e_cluster(request: pytest.FixtureRequest):
             namespace=namespace,
             cluster_dns_ip=cluster_dns_ip,
             custom_objects_api=custom_objects_api,
+            environment_kwargs=environment_kwargs,
         )
     finally:
         if namespace_created:

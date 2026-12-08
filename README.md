@@ -271,7 +271,7 @@ run stock `harbor run` from the package virtual environment against the supplied
 kubeconfig context. The context needs permission to create and delete a namespace
 and must serve CiliumNetworkPolicy for the no-network trial.
 
-Each session creates one `harbor-kubernetes-e2e-<random>` namespace, verifies that
+Each session creates one namespace, `harbor-kubernetes-e2e-<random>` by default, verifies that
 `python:3.13-slim` can pull there before starting Harbor, and deletes the namespace
 in teardown even if a trial fails. It waits for the namespace to be gone. The tests
 do not create resources outside that namespace.
@@ -287,6 +287,17 @@ policy while it runs, confirms the completed environment setup that includes the
 package's convergence wait, and makes its `tests/test.sh` fail if TCP to the
 package's cluster-DNS address on port 53 remains reachable. The test output prints
 each trial's wall time.
+
+To run the trials under a cluster's pod admission policy, name the scratch namespace
+so that the policy applies to it with `--e2e-namespace-format`, where `{id}` stands
+for the random part. Pass the environment kwargs that the policy needs as a JSON
+object with `--e2e-environment-kwargs`:
+
+```bash
+uv run pytest tests/e2e/test_harbor_run.py -s -vv --e2e --kube-context staging \
+  --e2e-namespace-format 'harbor-runner-e2e-{id}-s' \
+  --e2e-environment-kwargs '{"session_id_annotation": false, "allow_image_mounts": false}'
+```
 
 To test detached exec from inside the cluster, run these commands in a Kubernetes
 Job. The Job must use the `harbor-runner` ServiceAccount by default. Its account

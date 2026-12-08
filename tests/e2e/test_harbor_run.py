@@ -36,6 +36,7 @@ class E2ECluster(Protocol):
     namespace: str
     cluster_dns_ip: str
     custom_objects_api: k8s_client.CustomObjectsApi
+    environment_kwargs: dict[str, object]
 
 
 @dataclass(frozen=True)
@@ -222,6 +223,7 @@ def _run_harbor(
                     # No `cluster_dns_ip`: run from outside the cluster, the environment must
                     # find the kube-dns Service itself, the path a plain `harbor run` takes.
                     "kwargs": {
+                        **e2e_cluster.environment_kwargs,
                         "namespace": e2e_cluster.namespace,
                         "kube_context": e2e_cluster.kube_context,
                     },
