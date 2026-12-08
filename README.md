@@ -189,9 +189,12 @@ Each trial pod carries two labels that the environment sets: `harbor-kubernetes/
 the pod name, by which the trial's network policy selects the pod, and
 `harbor-kubernetes/session-id-digest`, the first 63 hex digits of the SHA-256 of
 Harbor's session id. `pod_labels` may not set either. By default the pod also carries
-the session id itself in the annotation `harbor-kubernetes/session-id`. When a new
-attempt at a trial finds a pod of the same name, it deletes and replaces the pod only
-if the label or the annotation shows the pod was made for the same session.
+the session id itself in the annotation `harbor-kubernetes/session-id`, which
+`annotations` may not set. When a new attempt at a trial finds a pod of the same name,
+it deletes and replaces that pod only if it was made for the same session: the digest
+label decides, or, on a pod without it (made by 0.1.0), the annotation. The deletion
+names the uid of the pod that was read, so a pod created again under that name in
+the meantime is left alone and the attempt fails.
 
 Some clusters admit only pods whose annotations are on an exact allowlist, and only
 namespaced configuration, scratch and claim volumes. For such a cluster, set
@@ -298,6 +301,11 @@ uv run pytest tests/e2e/test_harbor_run.py -s -vv --e2e --kube-context staging \
   --e2e-namespace-format 'harbor-runner-e2e-{id}-s' \
   --e2e-environment-kwargs '{"session_id_annotation": false, "allow_image_mounts": false}'
 ```
+
+The example namespace comes under Hawk's policy as a sandbox namespace only when the
+Hawk deployment's runner namespace is `harbor-runner`: that policy covers namespaces
+that start with the runner namespace and a `-`, and treats those that end in `-s` as
+sandboxes.
 
 To test detached exec from inside the cluster, run these commands in a Kubernetes
 Job. The Job must use the `harbor-runner` ServiceAccount by default. Its account

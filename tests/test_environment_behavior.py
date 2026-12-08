@@ -58,7 +58,7 @@ def _environment(
     pod_labels: dict[str, str] | None = None,
     runtime_class_name: str | None = None,
     annotations: dict[str, str] | None = None,
-    session_id_annotation: bool = True,
+    session_id_annotation: bool | None = None,
     image_pull_secrets: list[str] | None = None,
     docker_image: str | None = _IMAGE,
     workdir: Path | None = None,
@@ -66,7 +66,7 @@ def _environment(
     ephemeral_storage_request: str | None = None,
     ephemeral_storage_limit: str | None = None,
     allow_public_network: bool = True,
-    allow_image_mounts: bool = True,
+    allow_image_mounts: bool | None = None,
     cluster_dns_ip: str | None = None,
 ) -> KubernetesEnvironment:
     return fake_environment(
@@ -316,7 +316,10 @@ async def test_a_pod_left_by_an_earlier_attempt_at_the_same_trial_is_replaced(
 ) -> None:
     cluster = FakeCluster()
     environment = _environment(tmp_path, cluster)
-    cluster.pods[_POD] = environment.pod_manifest()
+    leftover = environment.pod_manifest()
+    assert leftover.metadata is not None
+    leftover.metadata.uid = "earlier-attempt"
+    cluster.pods[_POD] = leftover
 
     await environment.start(False)
 
@@ -326,9 +329,60 @@ async def test_a_pod_left_by_an_earlier_attempt_at_the_same_trial_is_replaced(
         ("create_pod", _POD),
         ("patch_policy", _POLICY),
     ]
+    [deletion] = cluster.pod_deletions
+    assert deletion is not None
+    assert deletion.preconditions is not None
+    assert deletion.preconditions.uid == "earlier-attempt"
     metadata = cluster.pods[_POD].metadata
     assert metadata is not None
     assert metadata.annotations == {SESSION_ID_ANNOTATION: _SESSION}
+
+
+async def test_a_pod_created_again_after_it_was_read_is_not_deleted(
+    tmp_path: Path,
+) -> None:
+    class RecreatedAfterRead(FakeCluster):
+        replacement: k8s_client.V1Pod | None = None
+
+        @override
+        def read_namespaced_pod(
+            self,
+            name: str,
+            namespace: str,
+            *,
+            _request_timeout: int | tuple[float, float] | None = None,
+        ) -> k8s_client.V1Pod:
+            read = super().read_namespaced_pod(
+                name, namespace, _request_timeout=_request_timeout
+            )
+            if self.replacement is not None:
+                self.pods[name] = self.replacement
+                self.replacement = None
+            return read
+
+    cluster = RecreatedAfterRead()
+    environment = _environment(tmp_path, cluster)
+    leftover = environment.pod_manifest()
+    assert leftover.metadata is not None
+    leftover.metadata.uid = "earlier-attempt"
+    cluster.pods[_POD] = leftover
+    other_session = "task-7__aB3De__env"
+    replacement = environment.pod_manifest()
+    assert replacement.metadata is not None
+    replacement.metadata.uid = "another-session"
+    replacement.metadata.labels = {
+        SESSION_LABEL: _POD,
+        SESSION_ID_DIGEST_LABEL: _session_id_digest(other_session),
+    }
+    replacement.metadata.annotations = {SESSION_ID_ANNOTATION: other_session}
+    cluster.replacement = replacement
+
+    with pytest.raises(k8s_client.ApiException) as raised:
+        await environment.start(False)
+
+    assert raised.value.status == 409
+    assert ("delete_pod", _POD) not in cluster.calls
+    assert cluster.pods[_POD] is replacement
 
 
 async def test_a_policy_left_by_an_earlier_attempt_is_replaced_and_deleted_at_stop(
@@ -399,6 +453,46 @@ async def test_a_pod_another_session_folds_onto_is_never_deleted(
     assert cluster.pods[_POD] is other
 
 
+async def test_a_pod_release_0_1_0_left_for_another_session_is_never_deleted(
+    tmp_path: Path,
+) -> None:
+    # 0.1.0 named the trial's session in the annotation alone.
+    cluster = FakeCluster()
+    environment = _environment(tmp_path, cluster)
+    other = environment.pod_manifest()
+    other_session = "task-7__aB3De__env"
+    assert other.metadata is not None
+    other.metadata.labels = {SESSION_LABEL: _POD}
+    other.metadata.annotations = {SESSION_ID_ANNOTATION: other_session}
+    cluster.pods[_POD] = other
+
+    with pytest.raises(RuntimeError, match="not this trial's to replace") as raised:
+        await environment.start(False)
+
+    assert other_session in str(raised.value)
+    assert ("delete_pod", _POD) not in cluster.calls
+    assert cluster.pods[_POD] is other
+
+
+async def test_a_pod_that_names_no_harbor_session_is_never_deleted(
+    tmp_path: Path,
+) -> None:
+    cluster = FakeCluster()
+    environment = _environment(tmp_path, cluster)
+    other = environment.pod_manifest()
+    assert other.metadata is not None
+    other.metadata.labels = None
+    other.metadata.annotations = None
+    cluster.pods[_POD] = other
+
+    with pytest.raises(RuntimeError, match="not this trial's to replace") as raised:
+        await environment.start(False)
+
+    assert "names no Harbor session" in str(raised.value)
+    assert ("delete_pod", _POD) not in cluster.calls
+    assert cluster.pods[_POD] is other
+
+
 async def test_without_its_annotation_a_pod_is_still_replaced_by_its_own_trial(
     tmp_path: Path,
 ) -> None:
@@ -453,6 +547,27 @@ async def test_without_annotations_a_pod_another_session_folds_onto_is_never_del
     assert other_digest in str(raised.value)
     assert ("delete_pod", _POD) not in cluster.calls
     assert cluster.pods[_POD] is other
+
+
+def test_by_default_the_pod_keeps_its_session_annotation_and_image_volumes(
+    tmp_path: Path,
+) -> None:
+    image: ServiceVolumeConfig = {
+        "type": "image",
+        "source": "registry.example/cli:1",
+        "target": "/opt/agent-cli",
+        "read_only": True,
+    }
+    # Neither session_id_annotation nor allow_image_mounts is passed.
+    pod = _environment(tmp_path, FakeCluster(), mounts=[image]).pod_manifest()
+
+    assert pod.metadata is not None
+    assert pod.metadata.annotations == {SESSION_ID_ANNOTATION: _SESSION}
+    assert pod.spec is not None
+    assert pod.spec.volumes is not None
+    [volume] = pod.spec.volumes
+    assert volume.image is not None
+    assert volume.image.reference == "registry.example/cli:1"
 
 
 def test_an_image_mount_is_the_pods_read_only_image_volume(tmp_path: Path) -> None:
@@ -1227,6 +1342,19 @@ def test_pod_labels_may_not_take_the_providers_session_id_digest_label(
 ) -> None:
     with pytest.raises(ValueError, match=SESSION_ID_DIGEST_LABEL):
         _environment(tmp_path, FakeCluster(), pod_labels={SESSION_ID_DIGEST_LABEL: "x"})
+
+
+@pytest.mark.parametrize("session_id_annotation", [None, False])
+def test_annotations_may_not_take_the_providers_session_id_annotation(
+    tmp_path: Path, session_id_annotation: bool | None
+) -> None:
+    with pytest.raises(ValueError, match=SESSION_ID_ANNOTATION):
+        _environment(
+            tmp_path,
+            FakeCluster(),
+            annotations={SESSION_ID_ANNOTATION: "task-7__aB3De__env"},
+            session_id_annotation=session_id_annotation,
+        )
 
 
 def test_preflight_accepts_a_kubeconfig_and_refuses_no_credentials(

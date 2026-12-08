@@ -104,6 +104,8 @@ DEFAULT_POD_READY_TIMEOUT_SEC: Final = 900.0
 LOOPBACK_NAMESERVER: Final = "127.0.0.1"
 RUNNER_RESOLV_CONF: Final = Path("/etc/resolv.conf")
 K8S_NAME_MAX_LENGTH: Final = 63
+# Kubernetes caps a label value at 63 characters.
+K8S_LABEL_VALUE_MAX_LENGTH: Final = 63
 COMPOSE_FILE_NAME: Final = "docker-compose.yaml"
 _ATTACHED_TIMEOUT_MAX_SEC: Final = 120
 _EGRESS_CONNECT_TIMEOUT_SEC: Final = 4
@@ -610,6 +612,11 @@ class KubernetesEnvironment(BaseEnvironment):
         self.kube_context: str | None = kube_context
         self.runtime_class_name: str | None = runtime_class_name
         self.pod_labels: dict[str, str] = validated_pod_labels(pod_labels)
+        if SESSION_ID_ANNOTATION in (annotations or {}):
+            raise ValueError(
+                f"annotations may not set {SESSION_ID_ANNOTATION!r}: the provider owns "
+                + "it, and a later attempt at the trial recognizes its own pod by it."
+            )
         self.annotations: dict[str, str] = dict(annotations or {})
         self.session_id_annotation: bool = session_id_annotation
         self.image_pull_policy: str = image_pull_policy
@@ -625,7 +632,7 @@ class KubernetesEnvironment(BaseEnvironment):
         self.allow_image_mounts: bool = allow_image_mounts
         self.cluster_dns_ip: str | None = cluster_dns_ip
         self.session_id_digest: str = sha256(session_id.encode("utf-8")).hexdigest()[
-            :K8S_NAME_MAX_LENGTH
+            :K8S_LABEL_VALUE_MAX_LENGTH
         ]
         self.pod_name: str = _k8s_name(session_id)
         self.network_policy_name: str = f"{self.pod_name}-sandbox-egress"
@@ -1118,31 +1125,41 @@ class KubernetesEnvironment(BaseEnvironment):
                 namespace=self.namespace,
             )
             existing_metadata = existing.metadata or k8s_client.V1ObjectMeta()
-            existing_labels = existing_metadata.labels or {}
-            existing_annotations = existing_metadata.annotations or {}
-            owner = existing_annotations.get(SESSION_ID_ANNOTATION)
-            # A pod made by 0.1.0 names its session in the annotation alone.
-            if (
-                existing_labels.get(SESSION_ID_DIGEST_LABEL) != self.session_id_digest
-                and owner != self.session_id
-            ):
+            digest = (existing_metadata.labels or {}).get(SESSION_ID_DIGEST_LABEL)
+            owner = (existing_metadata.annotations or {}).get(SESSION_ID_ANNOTATION)
+            # The label decides when present; a pod made by 0.1.0 has only the annotation.
+            if digest is not None:
+                ours = digest == self.session_id_digest
+            else:
+                ours = owner == self.session_id
+            if not ours:
+                if digest is None and owner is None:
+                    raise RuntimeError(
+                        f"Pod {self.pod_name} already exists and names no Harbor "
+                        + f"session: it has neither the {SESSION_ID_DIGEST_LABEL!r} "
+                        + f"label nor the {SESSION_ID_ANNOTATION!r} annotation, so it "
+                        + "is not this trial's to replace."
+                    ) from error
                 claimant = (
                     f"Harbor session {owner!r}"
                     if owner is not None
-                    else "a Harbor session whose id digest is "
-                    + repr(existing_labels.get(SESSION_ID_DIGEST_LABEL))
+                    else f"a Harbor session whose id digest is {digest!r}"
                 )
                 raise RuntimeError(
                     f"Pod {self.pod_name} already exists for {claimant}, "
                     + f"not {self.session_id!r}: both fold to one pod name, so it is "
                     + "not this trial's to replace."
                 ) from error
+            # Delete only the pod that was read: a pod created under the same name
+            # since then fails the uid precondition instead.
             await asyncio.to_thread(
                 apis.pods.delete_namespaced_pod,
                 name=self.pod_name,
                 namespace=self.namespace,
                 body=k8s_client.V1DeleteOptions(
-                    grace_period_seconds=0, propagation_policy="Orphan"
+                    grace_period_seconds=0,
+                    propagation_policy="Orphan",
+                    preconditions=k8s_client.V1Preconditions(uid=existing_metadata.uid),
                 ),
             )
             await self._wait_for_pod_gone()

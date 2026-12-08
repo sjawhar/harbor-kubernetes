@@ -7,7 +7,7 @@ import shlex
 import subprocess
 from collections.abc import Callable
 from pathlib import Path
-from typing import Final
+from typing import Final, TypedDict
 
 from harbor.models.task.config import EnvironmentConfig, NetworkMode, NetworkPolicy
 from harbor.models.trial.config import ServiceVolumeConfig
@@ -229,8 +229,17 @@ class FakeCluster:
         body: k8s_client.V1DeleteOptions | None = None,
     ) -> object:
         del namespace
-        if self.pods.pop(name, None) is None:
+        pod = self.pods.get(name)
+        if pod is None:
             raise _not_found()
+        precondition = None if body is None else body.preconditions
+        if (
+            precondition is not None
+            and precondition.uid is not None
+            and (pod.metadata is None or pod.metadata.uid != precondition.uid)
+        ):
+            raise _conflict()
+        del self.pods[name]
         self.calls.append(("delete_pod", name))
         self.pod_deletions.append(body)
         return None
@@ -424,6 +433,11 @@ class FakeCluster:
         )
 
 
+class _OptionalPodSettings(TypedDict, total=False):
+    session_id_annotation: bool
+    allow_image_mounts: bool
+
+
 def network_policy(mode: NetworkMode) -> NetworkPolicy:
     """Return a minimal policy for the named network mode."""
     return NetworkPolicy(network_mode=mode)
@@ -439,7 +453,7 @@ def fake_environment(
     pod_labels: dict[str, str] | None = None,
     runtime_class_name: str | None = None,
     annotations: dict[str, str] | None = None,
-    session_id_annotation: bool = True,
+    session_id_annotation: bool | None = None,
     image_pull_secrets: list[str] | None = None,
     docker_image: str | None = IMAGE,
     workdir: Path | None = None,
@@ -447,10 +461,19 @@ def fake_environment(
     ephemeral_storage_request: str | None = None,
     ephemeral_storage_limit: str | None = None,
     allow_public_network: bool = True,
-    allow_image_mounts: bool = True,
+    allow_image_mounts: bool | None = None,
     cluster_dns_ip: str | None = None,
 ) -> KubernetesEnvironment:
-    """Build *environment_class* against *cluster* with fast polling for tests."""
+    """Build *environment_class* against *cluster* with fast polling for tests.
+
+    ``session_id_annotation`` and ``allow_image_mounts`` are passed on only when set,
+    so that by default the environment's own defaults apply.
+    """
+    settings: _OptionalPodSettings = {}
+    if session_id_annotation is not None:
+        settings["session_id_annotation"] = session_id_annotation
+    if allow_image_mounts is not None:
+        settings["allow_image_mounts"] = allow_image_mounts
     environment_dir = tmp_path / "task" / "environment"
     environment_dir.mkdir(parents=True, exist_ok=True)
     cluster.detached_runtime_dir = tmp_path / "pod-root" / "run"
@@ -471,7 +494,7 @@ def fake_environment(
         pod_labels=pod_labels,
         runtime_class_name=runtime_class_name,
         annotations=annotations,
-        session_id_annotation=session_id_annotation,
+        **settings,
         image_pull_secrets=image_pull_secrets,
         network_policy=network_policy(baseline),
         phase_network_policies=[network_policy(phase)],
@@ -479,7 +502,6 @@ def fake_environment(
         ephemeral_storage_request=ephemeral_storage_request,
         ephemeral_storage_limit=ephemeral_storage_limit,
         allow_public_network=allow_public_network,
-        allow_image_mounts=allow_image_mounts,
         cluster_dns_ip=cluster_dns_ip,
         apis=KubernetesApis(
             cluster, cluster, cluster.open_exec, cluster.open_exec_bounded

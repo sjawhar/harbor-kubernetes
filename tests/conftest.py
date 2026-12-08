@@ -93,7 +93,12 @@ def _namespace_format(config: pytest.Config) -> str:
 def _environment_kwargs(config: pytest.Config) -> dict[str, object]:
     raw = config.getoption("--e2e-environment-kwargs")
     assert isinstance(raw, str)
-    environment_kwargs: object = json.loads(raw)
+    try:
+        environment_kwargs: object = json.loads(raw)
+    except json.JSONDecodeError as error:
+        raise pytest.UsageError(
+            f"--e2e-environment-kwargs is not valid JSON: {error}"
+        ) from error
     if not isinstance(environment_kwargs, dict):
         raise pytest.UsageError("--e2e-environment-kwargs must be a JSON object")
     return cast(dict[str, object], environment_kwargs)
