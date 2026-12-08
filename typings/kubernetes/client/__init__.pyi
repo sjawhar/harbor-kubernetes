@@ -19,6 +19,7 @@ class ApiClient:
     request: Callable[..., object]
     def __init__(self, configuration: Configuration | None = None) -> None: ...
     def close(self) -> None: ...
+    def sanitize_for_serialization(self, obj: object) -> object: ...
 
 class ApiException(Exception):
     status: int | None
@@ -120,9 +121,14 @@ class V1PodDNSConfig:
 class V1Affinity: ...
 class V1Toleration: ...
 
+class V1LocalObjectReference:
+    name: str | None
+    def __init__(self, *, name: str | None = None) -> None: ...
+
 class V1PodSpec:
     containers: list[V1Container]
     restart_policy: str | None
+    image_pull_secrets: list[V1LocalObjectReference] | None
     automount_service_account_token: bool | None
     enable_service_links: bool | None
     runtime_class_name: str | None
@@ -137,6 +143,7 @@ class V1PodSpec:
         *,
         containers: list[V1Container],
         restart_policy: str | None = None,
+        image_pull_secrets: list[V1LocalObjectReference] | None = None,
         automount_service_account_token: bool | None = None,
         enable_service_links: bool | None = None,
         runtime_class_name: str | None = None,

@@ -170,6 +170,7 @@ Configure the environment at the Harbor job level:
       "pod_labels": {"app.kubernetes.io/part-of": "harbor"},
       "annotations": {"example.com/owner": "evaluation-team"},
       "image_pull_policy": "IfNotPresent",
+      "image_pull_secrets": ["registry-credentials"],
       "pod_ready_timeout_sec": 900,
       "ephemeral_storage_request": "8Gi",
       "ephemeral_storage_limit": "16Gi"
@@ -179,7 +180,33 @@ Configure the environment at the Harbor job level:
 ```
 
 `namespace` is required. `runtime_class_name`, labels, annotations, image-pull policy,
-timeout, and ephemeral-storage quantities are optional pod settings.
+image-pull Secrets, timeout, and ephemeral-storage quantities are optional pod settings.
+`image_pull_secrets` names Secrets of type `kubernetes.io/dockerconfigjson` in the
+trial namespace. The kubelet uses them to pull the task image, for example from a
+private registry.
+
+Each trial pod carries two labels that the environment sets: `harbor-kubernetes/session`,
+the pod name, by which the trial's network policy selects the pod, and
+`harbor-kubernetes/session-id-digest`, the first 63 hex digits of the SHA-256 of
+Harbor's session id. `pod_labels` may not set either. By default the pod also carries
+the session id itself in the annotation `harbor-kubernetes/session-id`, which
+`annotations` may not set. When a new attempt at a trial finds a pod of the same name,
+it deletes and replaces that pod only if it was made for the same session: the digest
+label decides, or, on a pod without it (made by 0.1.0), the annotation. The deletion
+names the uid of the pod that was read, so a pod created again under that name in
+the meantime is left alone and the attempt fails.
+
+Some clusters admit only pods whose annotations are on an exact allowlist, and only
+namespaced configuration, scratch and claim volumes. For such a cluster, set
+`session_id_annotation: false` to leave out the session-id annotation. Also set
+`allow_image_mounts: false` to refuse, before the pod is created, a trial whose Harbor
+mounts include an `image` mount, which the pod would otherwise mount as a Kubernetes
+image volume. The refusal names each image mount. Both settings are `true` by default.
+[Hawk](https://github.com/METR/hawk)'s
+[final-pod admission policy](https://github.com/METR/hawk/blob/28e6f5b5cdc96fdc8a48b2c736f343f3a71bb15e/infra/hawk/pod_security.yaml)
+is such a policy. A trial pod with both settings `false` passes it, as long as its
+annotations are on that policy's allowlist and its runtime class, if set, is one that
+the policy allows.
 
 `kube_context` names a context of the kubeconfig: the files that `KUBECONFIG` names,
 or `~/.kube/config` when `KUBECONFIG` is not set. When `kube_context` is set, the
@@ -247,7 +274,7 @@ run stock `harbor run` from the package virtual environment against the supplied
 kubeconfig context. The context needs permission to create and delete a namespace
 and must serve CiliumNetworkPolicy for the no-network trial.
 
-Each session creates one `harbor-kubernetes-e2e-<random>` namespace, verifies that
+Each session creates one namespace, `harbor-kubernetes-e2e-<random>` by default, verifies that
 `python:3.13-slim` can pull there before starting Harbor, and deletes the namespace
 in teardown even if a trial fails. It waits for the namespace to be gone. The tests
 do not create resources outside that namespace.
@@ -263,6 +290,22 @@ policy while it runs, confirms the completed environment setup that includes the
 package's convergence wait, and makes its `tests/test.sh` fail if TCP to the
 package's cluster-DNS address on port 53 remains reachable. The test output prints
 each trial's wall time.
+
+To run the trials under a cluster's pod admission policy, name the scratch namespace
+so that the policy applies to it with `--e2e-namespace-format`, where `{id}` stands
+for the random part. Pass the environment kwargs that the policy needs as a JSON
+object with `--e2e-environment-kwargs`:
+
+```bash
+uv run pytest tests/e2e/test_harbor_run.py -s -vv --e2e --kube-context staging \
+  --e2e-namespace-format 'harbor-runner-e2e-{id}-s' \
+  --e2e-environment-kwargs '{"session_id_annotation": false, "allow_image_mounts": false}'
+```
+
+The example namespace comes under Hawk's policy as a sandbox namespace only when the
+Hawk deployment's runner namespace is `harbor-runner`: that policy covers namespaces
+that start with the runner namespace and a `-`, and treats those that end in `-s` as
+sandboxes.
 
 To test detached exec from inside the cluster, run these commands in a Kubernetes
 Job. The Job must use the `harbor-runner` ServiceAccount by default. Its account

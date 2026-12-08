@@ -10,6 +10,7 @@ from harbor.models.task.config import NetworkMode, NetworkPolicy
 
 SESSION_LABEL = "harbor-kubernetes/session"
 SESSION_ID_ANNOTATION = "harbor-kubernetes/session-id"
+SESSION_ID_DIGEST_LABEL = "harbor-kubernetes/session-id-digest"
 CILIUM_POLICY_GROUP = "cilium.io"
 CILIUM_POLICY_VERSION = "v2"
 CILIUM_POLICY_PLURAL = "ciliumnetworkpolicies"
@@ -133,12 +134,17 @@ class CiliumPolicyOwnerPatch(TypedDict):
 
 
 def validated_pod_labels(pod_labels: Mapping[str, str] | None) -> dict[str, str]:
-    """Copy caller labels while reserving the provider's pod identity label."""
+    """Copy caller labels while reserving the provider's pod identity labels."""
     labels = dict(pod_labels or {})
     if SESSION_LABEL in labels:
         raise ValueError(
             f"pod_labels may not set {SESSION_LABEL!r}: the provider owns it, and the "
             + "trial's network policy selects the pod by it."
+        )
+    if SESSION_ID_DIGEST_LABEL in labels:
+        raise ValueError(
+            f"pod_labels may not set {SESSION_ID_DIGEST_LABEL!r}: the provider owns it, "
+            + "and a later attempt at the trial recognizes its own pod by it."
         )
     return labels
 

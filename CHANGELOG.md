@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- Adds `image_pull_secrets`, a list of Secret names the trial pod pulls its image with.
+- Labels each trial pod `harbor-kubernetes/session-id-digest` with a digest of Harbor's session id. A new attempt at a trial replaces a same-named pod only if that label shows it was made for the same session, or, on a pod without the label (made by 0.1.0), the `harbor-kubernetes/session-id` annotation does; a pod that names no session is refused with an error that says so. The deletion carries the read pod's uid as a precondition, so a pod created again under the name in between is not deleted. `pod_labels` may not set the label, and `annotations` may no longer set the `harbor-kubernetes/session-id` annotation.
+- Adds `session_id_annotation`, `true` by default. Set to `false`, the trial pod carries no `harbor-kubernetes/session-id` annotation, for a cluster that admits only allowlisted annotation keys.
+- Adds `allow_image_mounts`, `true` by default. Set to `false`, a trial with an `image` mount is refused before its pod is created, for a cluster that admits no image volumes.
+- The real-cluster tests take `--e2e-namespace-format` and `--e2e-environment-kwargs`, to run the trials under a cluster's pod admission policy.
+
 ## 0.1.0
 
 - Adds `harbor_kubernetes:KubernetesEnvironment`, a Harbor environment selected with `environment.import_path`. It runs each trial as one Kubernetes pod from the task's prebuilt `docker_image` and carries Harbor's commands and file transfers over Kubernetes exec. It refuses Docker Compose tasks and tasks without a prebuilt image.
